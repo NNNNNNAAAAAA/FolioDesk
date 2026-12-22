@@ -1,0 +1,46 @@
+# FolioDesk
+
+A Chinese-language desktop search interface for Windows, built on the DocFetcher 1.1.27 portable engine. FolioDesk is an independent project. It ships source code only.
+
+FolioDesk 是面向 Windows 的中文本地文档搜索工具。选择一个或多个文件夹，建立索引后，可以检索 PDF、Word、Excel 等文档正文，在结果旁预览命中内容。原文件由系统默认应用打开。
+
+## 从源码运行
+
+需要 Windows 64 位、[DocFetcher 1.1.27 Windows 64 位便携版](https://docfetcher.sourceforge.io/download/) 和包含 `javac.exe` 的 JDK。请从官方站点下载并解压便携版，保留其目录结构。建议使用独立、可写的解压目录，路径中避免分号。已验证的组合为 Windows 11、JDK 8 编译器和便携版自带的 Java 21 运行时。
+
+在项目根目录打开 PowerShell。将下方路径改为自己的 DocFetcher 解压目录。如果没有设置 `JAVA_HOME` 且 `javac` 不在 PATH 中，请加上 `-JdkHome '你的 JDK 目录'`。
+
+```powershell
+$engine = 'C:\Apps\DocFetcher-1.1.27-Windows-64bit-Portable'
+.\build.ps1 -DocFetcherHome $engine -Start
+```
+
+首次启动打开设置中心，默认没有选中任何资料目录。在「目录与规则」里添加一个小文件夹，保存并重开窗口，然后点「更新索引」。请先用少量可信文件测试。尚未建库时，搜索不会返回内容。
+
+## 使用
+
+- 按 **Ctrl + K** 聚焦搜索，按 **Ctrl + 逗号** 打开设置中心。
+- 「连续词组」适合中文短语。高级模式支持 `发票 AND 采购`、`4820*` 等 DocFetcher 查询。高级模式仅查询引擎索引。
+- 单击结果预览，双击常见文件按系统默认关联打开。可按类型筛选、切换排序、调整预览宽度、字体和主题。
+- 在设置中用 `pdf,docx,xlsx` 限制扩展名，用 `*.tmp,~$*,cache` 等规则排除文件或目录。移出目录会停止显示其结果，磁盘上的历史索引会保留。
+- 默认手动更新。可选择窗口运行期间的更新间隔，关闭程序不会创建常驻服务。切换存储位置或改用 Ansj 中文分词时需单独建库，原库会保留。
+- 离线 OCR 需启用 Windows PowerShell 5.1 和相应 Windows OCR 语言包，提供简体中文、英语和德语选项。可在预览区手动识别，也可在更新时限量识别。PDF 按设定的前几页逐页渲染，最长 10 页。识别质量取决于原稿。
+
+## 存储与隐私
+
+默认数据目录为 `%LOCALAPPDATA%\FolioDesk`。本项目没有上传文档的功能。索引、路径、预览及 OCR 缓存可能包含敏感信息，请妥善保管，不要将数据目录提交到 Git 或公开同步。关闭 OCR 会停止检索缓存，原有文字仍保留在本地。
+
+默认 Java 堆上限 1,400 MB，进程和 OCR 的总内存还包括堆外开销。索引目录达到 2 GB 或所在磁盘剩余空间低于 12 GB 时会请求停止更新。检查按间隔执行，解析或合并文件可能暂时超出阈值。超大、加密、损坏或不支持的文档可能只有文件名可查。默认不展开压缩包。查询最多显示前 5,000 条引擎结果。
+
+## 验证
+
+```powershell
+.\build.ps1 -DocFetcherHome $engine -Test
+.\build.ps1 -DocFetcherHome $engine -TestOcr
+```
+
+第一条测试会在系统临时目录生成独立配置和自建文本，检查中文检索、过滤、增量更新和空间保护。第二条还会生成测试图片并验证英文 OCR，需安装英语（美国）识别包。测试进程会打印样本目录，便于检查。代码依赖 DocFetcher 内部接口，其他版本尚未验证。
+
+## 许可证与项目关系
+
+本仓库源码按 [Eclipse Public License 1.0](LICENSE) 发布，SPDX 标识为 `EPL-1.0`。FolioDesk 由独立开发者维护，与 DocFetcher 官方项目无隶属关系。仓库不包含 DocFetcher、JRE、第三方 JAR、字体、图标或工作资料。请查阅[第三方组件说明](THIRD_PARTY.md)了解依赖来源及再分发注意事项。

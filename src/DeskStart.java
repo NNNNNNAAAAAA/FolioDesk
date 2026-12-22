@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: EPL-1.0
+
+import java.io.*;
+import java.util.*;
+import java.util.regex.*;
+import java.nio.file.*;
+import java.util.List;
+
+/** Configuration, local data paths and the small JVM launcher. */
+public class DeskStart extends EngineBridge {
+    static final File home = new File(System.getProperty("desk.home", new File(System.getenv("LOCALAPPDATA"), "FolioDesk").toString())).getAbsoluteFile().toPath().normalize().toFile();
+    static final File conf = new File(home, "desk.properties");
+    static final long MB = 1048576L;
+
+    static class Config {
+        Properties p = new Properties();
+        List<File> dirs = new ArrayList<>();
+        File store = home;
+        int memory = 1400;
+        int limit = 2048;
+        int reserve = 12;
+        int interval = 0;
+        int analyzer = 0;
+        int scale = 0;
+        int layout = 0;
+        int pages = 1;
+        int batch = 0;
+        int preview = 5;
+        boolean dark = true;
+        boolean ocr = false;
+        boolean phrase = true;
+        String family = "Microsoft YaHei UI";
+        String include = "";
+        String exclude = "";
+        String language = "zh-Hans-CN";
+        Pattern allow;
+        Pattern deny;
+
+        Config() {
+        }
+
+        File box() {
+            return analyzer == 0 ? store : new File(store, "Ansj");
+        }
+
+        String get(String s, String d) {
+            return p.getProperty(s, d);
+        }
+
+        int val(String k, int d, int lo, int hi) {
+            int v = Integer.parseInt(get(k, d + ""));
+            return v < lo || v > hi ? d : v;
+        }
+
+        static Config load() throws Exception {
+            Config c = new Config();
+            if (conf.isFile()) try (final InputStream in = new FileInputStream(conf);) {
+                c.p.load(in);
+            }
+            c.decode();
+            return c;
+        }
+
+        void decode() {
+            memory = val("memory", 1400, 640, 3072);
+            limit = val("limit", 2048, 256, 16384);
+            reserve = val("reserve", 12, 2, 100);
+            interval = val("interval", 0, 0, 1440);
+            analyzer = val("analyzer", 0, 0, 2);
+            scale = val("scale", 0, -1, 3);
+            layout = val("layout", 0, 0, 2);
+            pages = val("pages", 1, 1, 10);
+            batch = val("batch", 0, 0, 20);
+            preview = val("preview", 5, 1, 10);
+            dark = Boolean.parseBoolean(get("dark", "true"));
+            ocr = Boolean.parseBoolean(get("ocr", "false"));
+            phrase = Boolean.parseBoolean(get("phrase", "true"));
+            include = get("include", "");
+            exclude = get("exclude", "");
+            language = get("language", "zh-Hans-CN");
+            family = get("family", "Microsoft YaHei UI");
+            store = new File(get("store", home.toString()));
+            dirs.clear();
+            for (String path : get("roots", "").split("\n")) if (!path.trim().isEmpty()) dirs.add(new File(path));
+            patterns();
+        }
+
+        void patterns() {
+            ArrayList<String> exts = new ArrayList<>();
+            ArrayList<String> masks = new ArrayList<>();
+            for (String e : include.toLowerCase(Locale.ROOT).split("[,，;；\\s]+")) {
+                e = e.replaceFirst("^\\*?\\.", "");
+                if (e.isEmpty()) continue;
+                if (!e.matches("[a-z0-9_+-]{1,16}")) throw new IllegalArgumentException("文件类型请填扩展名，用逗号分隔。");
+                exts.add(Pattern.quote(e));
+            }
+            for (String e : exclude.split("[,，;；\\n]+")) {
+                e = e.trim().replace('\\', '/');
+                if (e.isEmpty()) continue;
+                if (e.length() > 128 || e.chars().filter((x)->x == '*').count() > 5) throw new IllegalArgumentException("请缩短排除规则。");
+                StringBuilder r = new StringBuilder();
+                for (char x : e.toCharArray()) {
+                    if (x == '*') r.append("[^/]*"); else if (x == '?') r.append("[^/]"); else r.append(Pattern.quote("" + x));
+                }
+                masks.add(r.toString());
+            }
+            allow = exts.isEmpty() ? null : Pattern.compile("(?iu).*\\.(?:" + String.join("|", exts) + ")");
+            deny = masks.isEmpty() ? null : Pattern.compile("(?iu)(?:^|/)(?:" + String.join("|", masks) + ")(?:/|$)");
+        }
+
+        boolean blocked(String s) {
+            return deny != null && deny.matcher(s.replace('\\', '/')).find();
+        }
+
+        boolean accepts(String path) {
+            return !blocked(path) && (allow == null || allow.matcher(path).matches());
+        }
+
+        boolean scoped(File f) {
+            for (File dir : dirs) if (f.toPath().normalize().startsWith(dir.toPath())) return true;
+            return false;
+        }
+
+        void validate() throws Exception {
+            if (dirs.isEmpty()) throw new IOException("请至少保留一个索引目录。");
+            if (!store.isAbsolute()) throw new IOException("请指定完整的存储路径。");
+            store = store.getCanonicalFile();
+            if (!store.equals(home) && !store.getName().equals("FolioDesk-Index")) throw new IOException("请通过选择按钮指定存储位置。");
+            if (store.exists() && !store.equals(home) && !new File(store, ".desk").exists() && (!store.isDirectory() || store.list().length > 0)) throw new IOException("目标文件夹已有其他数据，请换一个位置。");
+            File parent = store.exists() ? store : store.getParentFile();
+            if (!parent.isDirectory() || !parent.canWrite()) throw new IOException("存储位置不可写。");
+            for (int i = 0; i < dirs.size(); i++) {
+                File f = dirs.get(i).getCanonicalFile();
+                if (!f.isDirectory() || f.getParentFile() == null || !f.canRead() || f.toString().startsWith("\\\\")) throw new IOException("请选择可读取的本机文件夹，不能选择整盘。");
+                for (File d : new File[]{home, store}) if (f.toPath().startsWith(d.toPath()) || d.toPath().startsWith(f.toPath())) throw new IOException("资料目录与索引存储位置不能重叠。");
+                for (int k = 0; k < i; k++) if (f.toPath().startsWith(dirs.get(k).toPath()) || dirs.get(k).toPath().startsWith(f.toPath())) throw new IOException("目录重复或互相包含。");
+                dirs.set(i, f);
+            }
+            if ((long)reserve * 1024 * MB >= parent.getUsableSpace()) throw new IOException("可用空间低于保留值，请调整存储位置或保留值。");
+            patterns();
+        }
+
+        String roots() {
+            List<String> out = new ArrayList<>();
+            for (File f : dirs) out.add(f.getPath());
+            return String.join("\n", out);
+        }
+
+        void save() throws Exception {
+            String[] keys = {"memory", "limit", "reserve", "interval", "analyzer", "scale", "layout", "pages", "batch", "preview", "dark", "ocr", "phrase", "include", "exclude", "language", "family", "store", "roots"};
+            Object[] vals = {memory, limit, reserve, interval, analyzer, scale, layout, pages, batch, preview, dark, ocr, phrase, include, exclude, language, family, store, roots()};
+            for (int i = 0; i < keys.length; i++) p.setProperty(keys[i], "" + vals[i]);
+            File tmp = File.createTempFile("settings-", ".tmp", home);
+            try (final OutputStream out = new FileOutputStream(tmp);) {
+                p.store(out, "FolioDesk");
+            }
+            Files.move(tmp.toPath(), conf.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        }
+
+        boolean structural(Config b) {
+            return !roots().equals(b.roots()) || !store.equals(b.store) || analyzer != b.analyzer || memory != b.memory || !include.equals(b.include) || !exclude.equals(b.exclude);
+        }
+    }
+
+    static File classes() throws Exception {
+        return new File(DeskStart.class.getProtectionDomain().getCodeSource().getLocation().toURI()).getCanonicalFile();
+    }
+
+    static void start(Config c) throws Exception {
+        start(c, false);
+    }
+
+    static void start(Config c, boolean show) throws Exception {
+        Files.createDirectories(new File(home, "temp").toPath());
+        String exe = new File("jre/bin/javaw.exe").getCanonicalPath();
+        ProcessBuilder pb = new ProcessBuilder(exe, "-Xmx" + c.memory + "m", "-XX:SoftRefLRUPolicyMSPerMB=30", "-Xss2m", "-Djava.library.path=lib", "-Djava.io.tmpdir=" + new File(home, "temp").getPath(), "-Ddesk.home=" + home, "-cp", classes().getPath() + ";lib/*;lang", "DeskUI");
+        if (show || c.dirs.isEmpty()) pb.command().add("settings");
+        pb.start();
+    }
+
+    public static void main(String[] args) {
+        try {
+            start(Config.load(), args.length > 0 && args[0].equals("settings"));
+        } catch (Exception e) {
+            javax.swing.JOptionPane.showMessageDialog(null, "启动失败  " + e.getMessage());
+        }
+    }
+}

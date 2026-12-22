@@ -1,0 +1,13 @@
+# Only source, build instructions, tests and licensing documents belong here.
+*
+!/.gitignore
+!/.gitattributes
+!/LICENSE
+!/README.md
+!/THIRD_PARTY.md
+!/build.ps1
+!/src/
+!/src/*.java
+!/src/DeskOCR.ps1
+!/test/
+!/test/Smoke.java

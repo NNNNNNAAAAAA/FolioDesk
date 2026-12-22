@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: EPL-1.0
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$DocFetcherHome,
+    [string]$JdkHome = $env:JAVA_HOME,
+    [switch]$Test,
+    [switch]$TestOcr,
+    [switch]$Start
+)
+$ErrorActionPreference = 'Stop'
+$engine = (Resolve-Path -LiteralPath $DocFetcherHome).Path
+$out = Join-Path $PSScriptRoot 'build\classes'
+$java = Join-Path $engine 'jre\bin\java.exe'
+$javaw = Join-Path $engine 'jre\bin\javaw.exe'
+$lib = Join-Path $engine 'lib'
+if (!(Test-Path -LiteralPath $java) -or !(Test-Path -LiteralPath $javaw) -or
+    !(Get-ChildItem -LiteralPath $lib -Filter 'net.sourceforge.docfetcher-1.1.27-portable*.jar')) {
+    throw 'Expected the extracted DocFetcher 1.1.27 portable Windows x64 directory.'
+}
+$javac = if ($JdkHome) { Join-Path $JdkHome 'bin\javac.exe' } else { (Get-Command javac.exe -ErrorAction Stop).Source }
+$src = Join-Path $PSScriptRoot 'src'
+[void][IO.Directory]::CreateDirectory($out)
+$files = @(Get-ChildItem -LiteralPath $src -Filter '*.java' -File | ForEach-Object { $_.FullName })
+if ($Test -or $TestOcr) { $files += Join-Path $PSScriptRoot 'test\Smoke.java' }
+& $javac -encoding UTF-8 -proc:none -cp "$lib\*" -d $out @files
+if ($LASTEXITCODE -ne 0) { throw 'Compilation failed.' }
+Copy-Item -LiteralPath (Join-Path $src 'DeskOCR.ps1') -Destination $out -Force
+Write-Host 'Compiled FolioDesk.'
+if ($Test -or $TestOcr) {
+    Push-Location -LiteralPath $engine
+    try {
+        $mode = if ($TestOcr) { 'ocr' } else { 'search' }
+        & $java '-Xmx768m' '-Xss2m' '-Djava.library.path=lib' -cp "$out;lib/*;lang" Smoke $mode
+        if ($LASTEXITCODE -ne 0) { throw 'Smoke test failed.' }
+    } finally { Pop-Location }
+}
+if ($Start) {
+    $launcher = '-Xmx48m -cp "' + $out + ';lib/*;lang" DeskStart'
+    Start-Process -FilePath $javaw -ArgumentList $launcher -WorkingDirectory $engine
+}
