@@ -27,6 +27,7 @@ public class DeskStart extends EngineBridge {
         int batch = 0;
         int preview = 5;
         boolean dark = true;
+        boolean programUpdates = true;
         boolean ocr = false;
         boolean phrase = true;
         String family = "Microsoft YaHei UI";
@@ -72,6 +73,7 @@ public class DeskStart extends EngineBridge {
             pages = val("pages", 1, 1, 10);
             batch = val("batch", 0, 0, 20);
             preview = val("preview", 5, 1, 10);
+            programUpdates = Boolean.parseBoolean(get("programUpdates", "true"));
             dark = Boolean.parseBoolean(get("dark", "true"));
             ocr = Boolean.parseBoolean(get("ocr", "false"));
             phrase = Boolean.parseBoolean(get("phrase", "true"));
@@ -79,7 +81,7 @@ public class DeskStart extends EngineBridge {
             exclude = get("exclude", "");
             language = get("language", "zh-Hans-CN");
             family = get("family", "Microsoft YaHei UI");
-            store = new File(get("store", home.toString()));
+            store = get("store", "").isEmpty() ? home : new File(get("store", home.toString()));
             dirs.clear();
             for (String path : get("roots", "").split("\n")) if (!path.trim().isEmpty()) dirs.add(new File(path));
             patterns();
@@ -147,8 +149,8 @@ public class DeskStart extends EngineBridge {
         }
 
         void save() throws Exception {
-            String[] keys = {"memory", "limit", "reserve", "interval", "analyzer", "scale", "layout", "pages", "batch", "preview", "dark", "ocr", "phrase", "include", "exclude", "language", "family", "store", "roots"};
-            Object[] vals = {memory, limit, reserve, interval, analyzer, scale, layout, pages, batch, preview, dark, ocr, phrase, include, exclude, language, family, store, roots()};
+            String[] keys = {"programUpdates", "memory", "limit", "reserve", "interval", "analyzer", "scale", "layout", "pages", "batch", "preview", "dark", "ocr", "phrase", "include", "exclude", "language", "family", "store", "roots"};
+            Object[] vals = {programUpdates, memory, limit, reserve, interval, analyzer, scale, layout, pages, batch, preview, dark, ocr, phrase, include, exclude, language, family, store.equals(home) ? "" : store, roots()};
             for (int i = 0; i < keys.length; i++) p.setProperty(keys[i], "" + vals[i]);
             File tmp = File.createTempFile("settings-", ".tmp", home);
             try (final OutputStream out = new FileOutputStream(tmp);) {

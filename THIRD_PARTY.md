@@ -1,6 +1,6 @@
 # Third-party components
 
-FolioDesk is an independently developed front end for the open-source DocFetcher portable edition. The names below identify compatibility. No endorsement is implied. This repository distributes FolioDesk source code under [EPL-1.0](LICENSE). It does not redistribute the upstream application, Java runtime, third-party libraries, fonts or Windows components.
+FolioDesk is an independently developed front end for the open-source DocFetcher portable edition. The Windows portable ZIP includes the FolioDesk launcher, compiled FolioDesk classes, an OCR script, corresponding application source, build scripts and documentation. The names below identify compatibility. No endorsement is implied. This repository distributes FolioDesk source code under [EPL-1.0](LICENSE). It does not redistribute the upstream application, Java runtime, third-party libraries, fonts or Windows components.
 
 | Component used at runtime | Role and origin | License information |
 | --- | --- | --- |
@@ -10,6 +10,12 @@ FolioDesk is an independently developed front end for the open-source DocFetcher
 | Ansj 5.1.2 and Lucene integration | Optional Chinese tokenization through DocFetcher | See the upstream distribution's `misc/licenses.zip`, including `ansj/LICENSE.txt` (Apache License 2.0), and the applicable notices in each artifact. |
 | Java runtime supplied with DocFetcher | Launches the desktop application | See the runtime's `legal` directory for module-specific terms and notices. |
 | Windows OCR, Windows PowerShell and system fonts | Optional system services and local display | Supplied separately by Microsoft under the applicable Windows terms. No language packs or fonts are included. |
+
+## Portable distribution boundary
+
+The launcher retrieves the publisher's original archive directly on the end user's computer or accepts the same archive locally. The package is pinned to [DocFetcher 1.1.27 Windows x64 portable](https://sourceforge.net/projects/docfetcher/files/docfetcher/1.1.27/DocFetcher-1.1.27-Windows-64bit-Portable.zip/download), SHA-256 `ae76d2070f15f34838ca4dcd60b48506e503cc58e7310dcd4cbed07f27f2dc96`. The runtime is not uploaded to our releases. The launcher retains the upstream distribution's license material, including `misc/licenses.zip`, `jre/legal` and notices inside individual JARs. The PDFBox JAR used by the build is not included in the output.
+
+FolioDesk source matching the executable is provided in the ZIP under `source/` and in the [public repository](https://github.com/NNNNNNAAAAAA/FolioDesk) at the release tag. The application is provided under the accompanying EPL-1.0, including its warranty disclaimer and limitation of liability. This project makes no warranties on behalf of upstream contributors. The Windows .NET Framework is a system prerequisite.
 
 This table identifies the principal integrations, not every transitive dependency of the portable engine. If you distribute a combined binary package, review each included artifact, its notices, source code availability obligations and applicable redistribution terms. Keep the upstream license files intact. DocFetcher Pro and proprietary editions are outside the scope of this project.
 

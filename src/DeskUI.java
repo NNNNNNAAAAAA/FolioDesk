@@ -935,6 +935,7 @@ public class DeskUI extends DeskLibrary {
                 {
                     if (optionsFirst) invokeLater(()->options());
                     schedule();
+                    PortableUpdates.schedule();
                     new javax.swing.Timer(1200, (e)->{
                         if (busy) stats();
                     }).start();

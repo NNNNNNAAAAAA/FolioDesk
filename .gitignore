@@ -11,3 +11,12 @@
 !/src/DeskOCR.ps1
 !/test/
 !/test/Smoke.java
+!/.github/
+!/.github/workflows/
+!/.github/workflows/release.yml
+!/packaging/
+!/packaging/Portable.cs
+!/packaging/VERSION
+!/packaging/START.txt
+!/packaging/release.ps1
+!/packaging/RELEASE.md

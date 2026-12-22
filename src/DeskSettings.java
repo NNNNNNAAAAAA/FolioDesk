@@ -37,6 +37,7 @@ public class DeskSettings extends DeskUI {
     JComboBox<String> size;
     JComboBox<String> layout;
     JComboBox<String> preview;
+    Toggle programUpdates;
     Toggle theme;
     Toggle phrase;
     Toggle ocr;
@@ -300,6 +301,10 @@ public class DeskSettings extends DeskUI {
 
     JPanel schedulePage() {
         JPanel p = stack();
+        if (PortableUpdates.available()) {
+            opt(p, "应用自动更新", "每日检查 GitHub 正式版，验证后下次启动生效。", programUpdates = new Toggle(draft.programUpdates));
+            opt(p, "FolioDesk   " + PortableUpdates.version(), "软件更新与下方的文件索引更新相互独立。", new Btn("检查应用更新", 1, () -> PortableUpdates.check(false)));
+        }
         opt(p, "增量更新频率", "搜索或识别进行中时延后，单次只运行一项任务。", interval = pick(idx(draft.interval, 0, 15, 30, 60, 180, 360, 1440), "仅手动", "每 15 分钟", "每 30 分钟", "每小时", "每 3 小时", "每 6 小时", "每 24 小时"));
         opt(p, "大表格预览上限", "超出后仍可使用默认程序打开。", preview = pick(idx(draft.preview, 1, 3, 5, 10), "1 MB", "3 MB", "5 MB", "10 MB"));
         note(p, "后台更新会扫描目录变化。海量文件建议每 3 小时以上，或保持手动。");
@@ -379,6 +384,7 @@ public class DeskSettings extends DeskUI {
         draft.memory = num(memory, 768, 1024, 1400, 1792, 2048, 3072);
         draft.limit = num(limit, 256, 512, 1024, 2048, 4096, 8192);
         draft.reserve = num(reserve, 2, 5, 10, 12, 20, 30);
+        if (programUpdates != null) draft.programUpdates = programUpdates.isSelected();
         draft.interval = num(interval, 0, 15, 30, 60, 180, 360, 1440);
         draft.preview = num(preview, 1, 3, 5, 10);
         draft.analyzer = num(analyzer, 0, 2);
