@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: EPL-1.0
+import java.awt.*;
+import java.awt.event.*;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import javax.swing.*;
+
+/** Called on the Swing event thread. Only the hotkey listener waits for native messages. */
+final class WakeSupport {
+    static WindowsHotkey hotkey;
+    private static TrayIcon tray;
+    private static final Path REQUEST = DeskStart.home.toPath().resolve("show-search.request");
+
+    static boolean requestExisting() {
+        try {
+            if (!Files.exists(REQUEST)) Files.createFile(REQUEST);
+            return true;
+        } catch (IOException e) { return false; }
+    }
+
+    static void receiveRequest() {
+        try {
+            if (Files.isRegularFile(REQUEST) && Files.size(REQUEST) == 0 && Files.deleteIfExists(REQUEST))
+                showSearch();
+        } catch (IOException ignored) {}
+    }
+
+    static String label() {
+        if (hotkey != null && hotkey.active())
+            return WindowsHotkey.label(hotkey.modifiers, hotkey.key) + "   唤醒";
+        return DeskLibrary.cfg.wakeEnabled ? "全局快捷键不可用" : "Ctrl + K   搜索";
+    }
+
+    private static Timer pendingFocus;
+    private static void focusSearch(JFrame frame) {
+        if (pendingFocus != null) pendingFocus.stop();
+        pendingFocus = new Timer(75, new ActionListener() {
+            int remaining = 10;
+            @Override public void actionPerformed(ActionEvent event) {
+                Timer timer = (Timer) event.getSource();
+                if (timer != pendingFocus || !frame.isShowing() || DeskUI.settings) {
+                    timer.stop();
+                    return;
+                }
+                if (!frame.isFocused() && remaining == 9) WindowsHotkey.foreground(frame);
+                if (frame.isFocused() && (frame.getExtendedState() & Frame.ICONIFIED) == 0) {
+                    if (DeskUI.input.isFocusOwner()) {
+                        DeskUI.input.selectAll();
+                        timer.stop();
+                        return;
+                    }
+                    DeskUI.input.requestFocusInWindow();
+                }
+                if (--remaining == 0) timer.stop();
+            }
+        });
+        pendingFocus.setInitialDelay(0);
+        pendingFocus.start();
+    }
+
+    static void showSearch() {
+        JFrame frame = DeskUI.frame;
+        if (!frame.isVisible()) frame.setVisible(true);
+        if ((frame.getExtendedState() & Frame.ICONIFIED) != 0)
+            frame.setExtendedState(frame.getExtendedState() & ~Frame.ICONIFIED);
+        Window target = frame;
+        for (Window w : Window.getWindows()) {
+            if (w.isShowing() && w instanceof Dialog && ((Dialog) w).isModal()) target = w;
+        }
+        target.toFront();
+        WindowsHotkey.foreground(target);
+        target.requestFocus();
+        if (target == frame) focusSearch(frame);
+    }
+
+    static void exit() {
+        if (DeskUI.busy) {
+            showSearch();
+            JOptionPane.showMessageDialog(DeskUI.frame, "索引或识别正在运行，请等待完成或先停止任务。");
+            return;
+        }
+        if (DeskUI.settings) { showSearch(); return; }
+        if (hotkey != null) hotkey.close();
+        removeTray();
+        System.exit(0);
+    }
+
+    static void closeWindow() {
+        if (tray != null && DeskLibrary.cfg.closeToTray) DeskUI.frame.setVisible(false);
+        else exit();
+    }
+
+    private static void removeTray() {
+        if (tray != null) SystemTray.getSystemTray().remove(tray);
+        tray = null;
+    }
+
+    private static void ensureTray() throws IOException {
+        if (tray != null) return;
+        if (!SystemTray.isSupported()) throw new IOException("当前系统不支持托盘，请关闭收起到托盘选项。");
+        PopupMenu menu = new PopupMenu();
+        MenuItem open = new MenuItem("打开搜索");
+        MenuItem options = new MenuItem("设置中心");
+        MenuItem quit = new MenuItem("退出 FolioDesk");
+        open.addActionListener(e -> showSearch());
+        options.addActionListener(e -> { showSearch(); DeskUI.options(); });
+        quit.addActionListener(e -> exit());
+        menu.add(open);
+        menu.add(options);
+        menu.addSeparator();
+        menu.add(quit);
+        TrayIcon icon = new TrayIcon(DeskUI.frame.getIconImage(), "FolioDesk", menu);
+        icon.setImageAutoSize(true);
+        icon.addMouseListener(new MouseAdapter() {
+            @Override public void mouseClicked(MouseEvent e) {
+                if (e.getButton() == MouseEvent.BUTTON1) showSearch();
+            }
+        });
+        try {
+            SystemTray.getSystemTray().add(icon);
+            tray = icon;
+        } catch (AWTException e) { throw new IOException("无法创建系统托盘图标。", e); }
+    }
+
+    // Register the new binding first. A conflict or failed save must leave the old key working.
+    static void apply(DeskStart.Config next, boolean save) throws Exception {
+        WindowsHotkey old = hotkey;
+        WindowsHotkey candidate = null;
+        boolean hadTray = tray != null;
+        try {
+            if (next.wakeEnabled) {
+                if (old != null && old.active() && old.modifiers == next.wakeMods && old.key.equals(next.wakeKey))
+                    candidate = old;
+                else candidate = new WindowsHotkey(next.wakeMods, next.wakeKey, WakeSupport::showSearch);
+            }
+            if (next.closeToTray) ensureTray();
+            if (save) next.save();
+        } catch (Exception e) {
+            if (candidate != null && candidate != old) candidate.close();
+            if (!hadTray) removeTray();
+            throw e;
+        }
+        hotkey = candidate;
+        if (old != null && old != hotkey) old.close();
+        if (!next.closeToTray) removeTray();
+        if (tray != null) tray.setToolTip(hotkey == null ? "FolioDesk" :
+                "FolioDesk  ·  " + WindowsHotkey.label(hotkey.modifiers, hotkey.key));
+    }
+
+    static void start() {
+        try {
+            apply(DeskLibrary.cfg, false);
+        } catch (Exception e) {
+            if (DeskLibrary.cfg.closeToTray) {
+                try { ensureTray(); } catch (Exception ignored) {}
+            }
+            JOptionPane.showMessageDialog(DeskUI.frame, e.getMessage() + "\n请在设置中心的“快捷键与后台”中调整。");
+        }
+        DeskUI.stats();
+    }
+}

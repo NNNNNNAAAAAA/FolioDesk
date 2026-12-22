@@ -10,14 +10,14 @@ import javax.swing.plaf.basic.*;
 
 /** Modal settings editor. Changes are checked before saving or restarting the JVM. */
 public class DeskSettings extends DeskUI {
-    static final String[] tabs = {"目录与规则", "自动更新", "存储与资源", "中文搜索", "文字识别", "外观与布局"};
-    static final String[] desc = {"选择要检索的本地目录，并缩小文件范围。", "仅在搜索窗口打开时运行，不添加 Windows 启动项。", "为当前资料库设置空间保护，限制 Java 堆内存。", "选择分词方式和默认查询模式。", "使用本机 Windows OCR，图片和文字留在本机。", "调整搜索窗口的主题、文字和预览比例。"};
+    static final String[] tabs = {"目录与规则", "自动更新", "存储与资源", "中文搜索", "文字识别", "外观与布局", "快捷键与后台"};
+    static final String[] desc = {"选择要检索的本地目录，并缩小文件范围。", "仅在搜索窗口打开时运行，不添加 Windows 启动项。", "为当前资料库设置空间保护，限制 Java 堆内存。", "选择分词方式和默认查询模式。", "使用本机 Windows OCR，图片和文字留在本机。", "调整搜索窗口的主题、文字和预览比例。", "无需切换窗口，直接唤醒 FolioDesk 搜索。"};
     Config draft;
     JDialog box;
     JPanel pages;
     JPanel rail;
     CardLayout cards = new CardLayout();
-    Btn[] nav = new Btn[6];
+    Btn[] nav = new Btn[tabs.length];
     JLabel heading;
     JLabel sub;
     JLabel location;
@@ -104,6 +104,11 @@ public class DeskSettings extends DeskUI {
                 a.drawLine(5, 10, 15, 10);
                 break;
 
+            case 6:
+                a.drawRoundRect(1, 4, 18, 12, 3, 3);
+                for (int x = 5; x <= 15; x += 5) a.drawLine(x, 8, x, 9);
+                a.drawLine(6, 13, 14, 13);
+                break;
             case 5:
                 a.drawRoundRect(2, 3, 16, 14, 4, 4);
                 a.drawLine(9, 4, 9, 16);
@@ -299,6 +304,64 @@ public class DeskSettings extends DeskUI {
         return p;
     }
 
+    Toggle wakeEnabled;
+    Toggle closeToTray;
+    JComboBox<String> wakeKey;
+    JLabel comboPreview;
+    final Btn[] modifiers = new Btn[4];
+    final int[] flags = {8, 2, 1, 4};
+    int wakeMods;
+
+    void renderCombo() {
+        for (int i = 0; i < flags.length; i++) {
+            modifiers[i].mode = (wakeMods & flags[i]) != 0 ? 2 : 0;
+            modifiers[i].repaint();
+        }
+        comboPreview.setText(WindowsHotkey.label(wakeMods, (String)wakeKey.getSelectedItem()));
+    }
+
+    JPanel hotkeys() {
+        JPanel page = stack();
+        opt(page, "全局搜索快捷键", "在其他应用中按下组合键，唤醒并选中搜索框。", wakeEnabled = new Toggle(draft.wakeEnabled));
+        Card card = new Card(14, paper, edge, 16);
+        JPanel body = pane(0, 12);
+        JPanel titleBar = pane(8, 0);
+        titleBar.add(label("选择组合键", 14, true, ink));
+        comboPreview = label("", 14, true, blue);
+        titleBar.add(comboPreview, "East");
+        body.add(titleBar, "North");
+        String[] parts = {"Win", "Ctrl", "Alt", "Shift"};
+        JPanel line = row(6);
+        wakeMods = draft.wakeMods;
+        for (int i = 0; i < flags.length; i++) {
+            final int bit = flags[i];
+            modifiers[i] = new Btn(parts[i], 0, () -> {
+                wakeMods ^= bit;
+                renderCombo();
+            });
+            line.add(modifiers[i]);
+        }
+        line.add(label("  +  ", 15, true, hint));
+        java.util.List<String> values = new ArrayList<>();
+        for (char c : "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".toCharArray()) values.add(String.valueOf(c));
+        values.add("Space");
+        for (int k = 1; k <= 11; k++) values.add("F" + k);
+        wakeKey = pick(values.indexOf(draft.wakeKey), values.toArray(new String[0]));
+        wakeKey.setPreferredSize(new Dimension(100, 38));
+        wakeKey.setMaximumRowCount(10);
+        wakeKey.addActionListener(e -> renderCombo());
+        line.add(wakeKey);
+        renderCombo();
+        body.add(line);
+        body.add(label("蓝色按键已选中。保存时检查占用，冲突时原快捷键继续生效。", 12, false, hint), "South");
+        card.add(body);
+        put(page, card, 148);
+        opt(page, "关闭窗口时收起到托盘", "点 × 或按 Esc 后继续运行，可从托盘菜单退出。", closeToTray = new Toggle(draft.closeToTray));
+        note(page, "部分 Win 组合键由系统保留，可改选其他组合。Ctrl + K 始终用于窗口内搜索。");
+        note(page, "完全退出后快捷键失效。不会添加开机启动项。");
+        return page;
+    }
+
     JPanel schedulePage() {
         JPanel p = stack();
         if (PortableUpdates.available()) {
@@ -378,6 +441,11 @@ public class DeskSettings extends DeskUI {
     }
 
     void collect() throws Exception {
+        draft.wakeEnabled = wakeEnabled.isSelected();
+        draft.closeToTray = closeToTray.isSelected();
+        draft.wakeMods = wakeMods;
+        draft.wakeKey = (String) wakeKey.getSelectedItem();
+        if (draft.wakeEnabled && (wakeMods & 11) == 0) throw new IOException("请至少选择 Win、Ctrl、Alt 中的一项。");
         draft.dirs = Collections.list(folders.elements());
         draft.include = include.getText().trim();
         draft.exclude = exclude.getText().trim();
@@ -409,7 +477,7 @@ public class DeskSettings extends DeskUI {
                 request++;
                 querying = false;
             }
-            draft.save();
+            WakeSupport.apply(draft, true);
             if (restart) {
                 start(draft);
                 System.exit(0);
@@ -431,7 +499,7 @@ public class DeskSettings extends DeskUI {
     }
 
     void tab(int n) {
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < tabs.length; i++) {
             nav[i].mode = i == n ? 1 : 0;
             nav[i].repaint();
         }
@@ -459,10 +527,10 @@ public class DeskSettings extends DeskUI {
         cap.add(label("设置中心", 19, true, ink));
         put(rail, cap, 46);
         rail.add(Box.createVerticalStrut(18));
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < tabs.length; i++) {
             final int k = i;
             nav[i] = new Section(k, ()->tab(k));
-            put(rail, nav[i], 44);
+            put(rail, nav[i], 39);
         }
         rail.add(Box.createVerticalGlue());
         put(rail, label("  本地索引占用", 12, false, hint), 25);
@@ -490,8 +558,8 @@ public class DeskSettings extends DeskUI {
         center.add(header, "North");
         pages = new JPanel(cards);
         pages.setOpaque(false);
-        JPanel[] groups = {directory(), schedulePage(), resources(), languagePage(), recognition(), look()};
-        for (int i = 0; i < 6; i++) {
+        JPanel[] groups = {directory(), schedulePage(), resources(), languagePage(), recognition(), look(), hotkeys()};
+        for (int i = 0; i < tabs.length; i++) {
             JPanel group = groups[i];
             JPanel host = pane(0, 0);
             host.add(group, "North");

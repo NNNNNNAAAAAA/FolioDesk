@@ -541,6 +541,13 @@ public class DeskUI extends DeskLibrary {
         main.add(split);
         info = label("", 12, false, hint);
         main.add(info, "South");
+        main.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).put(KeyStroke.getKeyStroke("ESCAPE"), "hide");
+        main.getActionMap().put("hide", new AbstractAction() {
+            public void actionPerformed(ActionEvent e) {
+                if (cfg.closeToTray) WakeSupport.closeWindow();
+                else frame.setExtendedState(frame.getExtendedState() | Frame.ICONIFIED);
+            }
+        });
         main.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).put(KeyStroke.getKeyStroke("control COMMA"), "preferences");
         main.getActionMap().put("preferences", new AbstractAction(){
 
@@ -565,7 +572,7 @@ public class DeskUI extends DeskLibrary {
     }
 
     static void stats() {
-        info.setText(busy ? stage : String.format("索引记录   %,d     ·     %.1f MB     /     %s MB          %s          OCR %s          Ctrl + K   搜索", total, indexSize / 1048576.0, cfg.limit, cfg.interval == 0 ? "手动更新" : "每 " + cfg.interval + " 分钟更新", cfg.ocr ? "已启用" : "已关闭"));
+        info.setText(busy ? stage : String.format("索引记录   %,d     ·     %.1f MB     /     %s MB          %s          OCR %s          %s", total, indexSize / 1048576.0, cfg.limit, cfg.interval == 0 ? "手动更新" : "每 " + cfg.interval + " 分钟更新", cfg.ocr ? "已启用" : "已关闭", WakeSupport.label()));
     }
 
     static void showHits() {
@@ -890,7 +897,7 @@ public class DeskUI extends DeskLibrary {
         frame.addWindowListener(new WindowAdapter(){
 
             public void windowClosing(WindowEvent e) {
-                if (busy) JOptionPane.showMessageDialog(frame, "正在保存索引，请稍后关闭。"); else System.exit(0);
+                WakeSupport.closeWindow();
             }
         });
         Rectangle screen = GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
@@ -920,6 +927,7 @@ public class DeskUI extends DeskLibrary {
                 lock = handle.getChannel().tryLock();
                 if (lock == null) Thread.sleep(150);
             }
+            if (lock == null && WakeSupport.requestExisting()) return;
             if (lock == null) throw new IOException("搜索窗口已打开，请从任务栏切换。");
             init();
             dark = cfg.dark;
@@ -933,10 +941,12 @@ public class DeskUI extends DeskLibrary {
             SwingUtilities.invokeAndWait(()->{
                 window(true);
                 {
+                    WakeSupport.start();
                     if (optionsFirst) invokeLater(()->options());
                     schedule();
                     PortableUpdates.schedule();
                     new javax.swing.Timer(1200, (e)->{
+                        WakeSupport.receiveRequest();
                         if (busy) stats();
                     }).start();
                     if (cfg.dirs.isEmpty()) meta.setText("打开设置中心，添加本地文件夹"); else if (active.size() < cfg.dirs.size()) meta.setText("有目录尚未建索引，请点击右上角「更新索引」");

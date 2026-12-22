@@ -4,6 +4,10 @@ FolioDesk · Windows x64 便携版
 2. 双击 FolioDesk.exe。首次启动会从 SourceForge 获取 DocFetcher 1.1.27 官方便携版（约 117 MiB），核对 SHA-256 后解压。请预留至少 512 MiB 及索引空间。无需编译或安装 Java。
 3. 在设置中心添加资料文件夹并保存，重开后点击“更新索引”。不会默认扫描整盘。
 
+快捷键与后台
+打开“设置中心 → 快捷键与后台”，可启用全局搜索快捷键（预选 Win + Shift + F）和关闭时收起到托盘。两项默认关闭。
+收起到托盘后，按快捷键或点击托盘图标即可搜索。右击图标选择“退出 FolioDesk”可完全退出并释放快捷键。
+
 离线首次使用
 从 https://docfetcher.sourceforge.io/download/ 下载 Windows 64 位便携版 1.1.27。
 保留文件名 DocFetcher-1.1.27-Windows-64bit-Portable.zip，放到 FolioDesk.exe 旁边，无需解压。

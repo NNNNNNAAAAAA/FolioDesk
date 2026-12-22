@@ -32,6 +32,14 @@ $engine = 'C:\Apps\DocFetcher-1.1.27-Windows-64bit-Portable'
 
 首次启动打开设置中心，默认没有选中任何资料目录。在「目录与规则」里添加一个小文件夹，保存并重开窗口，然后点「更新索引」。请先用少量可信文件测试。尚未建库时，搜索不会返回内容。
 
+## 全局搜索快捷键
+
+在「设置中心 → 快捷键与后台」启用全局快捷键，选好组合后保存。预选 **Win + Shift + F**，支持 Win、Ctrl、Alt、Shift 搭配字母、数字、空格或 F1–F11，至少需要 Win、Ctrl、Alt 中的一项。系统保留或已被占用的组合会提示冲突，原快捷键继续生效。通过 Windows 注册快捷键，无需键盘钩子。
+
+- 在其他应用中按快捷键可恢复搜索窗口并选中原搜索词。设置对话框打开时优先返回该对话框。
+- 启用「关闭窗口时收起到托盘」后，按 Esc 或点 × 可隐藏窗口。左击托盘图标打开搜索，右击可进入设置或退出。未启用时 Esc 最小化，× 退出。
+- 两项功能默认关闭。完全退出后快捷键失效，不添加开机启动项。应用更新后请从托盘退出，再双击原始启动器切换到新版。
+
 ## 使用
 
 - 按 **Ctrl + K** 聚焦搜索，按 **Ctrl + 逗号** 打开设置中心。
@@ -58,7 +66,7 @@ $engine = 'C:\Apps\DocFetcher-1.1.27-Windows-64bit-Portable'
 
 ## 构建便携包
 
-在 Windows x64 上使用 PowerShell 7、JDK 17 和系统自带的 .NET Framework 4.8 编译器运行 `./packaging/release.ps1 -JdkHome $env:JAVA_HOME`。脚本从 Maven Central 获取校验值固定的 PDFBox 编译依赖，生成 `dist` 下的 ZIP 和 SHA-256 文件，并测试错误摘要、正常升级和拒绝降级。为避免覆盖，重复构建前请移走已有同名 ZIP。主分支的 `packaging/VERSION` 变化会触发发布工作流。
+在 Windows x64 上使用 PowerShell 7、JDK 17 和系统自带的 .NET Framework 4.8 编译器运行 `./packaging/release.ps1 -JdkHome $env:JAVA_HOME`。脚本从 Maven Central 获取校验值固定的 PDFBox 和 JNA 编译依赖，生成 `dist` 下的 ZIP 和 SHA-256 文件，并测试错误摘要、正常升级和拒绝降级。为避免覆盖，重复构建前请移走已有同名 ZIP。主分支的 `packaging/VERSION` 变化会触发发布工作流。
 
 ## 许可证与项目关系
 

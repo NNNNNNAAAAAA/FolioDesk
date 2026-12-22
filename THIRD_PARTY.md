@@ -8,12 +8,13 @@ FolioDesk is an independently developed front end for the open-source DocFetcher
 | Apache Lucene 6.6.3 | Index access through the DocFetcher distribution | [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) |
 | Apache PDFBox 2.0.35 | Rendering PDF pages locally for OCR | [Project and license](https://pdfbox.apache.org/) · Apache License 2.0 |
 | Ansj 5.1.2 and Lucene integration | Optional Chinese tokenization through DocFetcher | See the upstream distribution's `misc/licenses.zip`, including `ansj/LICENSE.txt` (Apache License 2.0), and the applicable notices in each artifact. |
+| Java Native Access (JNA) 3.2.7 | Windows hotkey registration and window activation via the existing DocFetcher runtime | See `jna/LICENSE` in the upstream `misc/licenses.zip` and the notices in the JAR. |
 | Java runtime supplied with DocFetcher | Launches the desktop application | See the runtime's `legal` directory for module-specific terms and notices. |
 | Windows OCR, Windows PowerShell and system fonts | Optional system services and local display | Supplied separately by Microsoft under the applicable Windows terms. No language packs or fonts are included. |
 
 ## Portable distribution boundary
 
-The launcher retrieves the publisher's original archive directly on the end user's computer or accepts the same archive locally. The package is pinned to [DocFetcher 1.1.27 Windows x64 portable](https://sourceforge.net/projects/docfetcher/files/docfetcher/1.1.27/DocFetcher-1.1.27-Windows-64bit-Portable.zip/download), SHA-256 `ae76d2070f15f34838ca4dcd60b48506e503cc58e7310dcd4cbed07f27f2dc96`. The runtime is not uploaded to our releases. The launcher retains the upstream distribution's license material, including `misc/licenses.zip`, `jre/legal` and notices inside individual JARs. The PDFBox JAR used by the build is not included in the output.
+The launcher retrieves the publisher's original archive directly on the end user's computer or accepts the same archive locally. The package is pinned to [DocFetcher 1.1.27 Windows x64 portable](https://sourceforge.net/projects/docfetcher/files/docfetcher/1.1.27/DocFetcher-1.1.27-Windows-64bit-Portable.zip/download), SHA-256 `ae76d2070f15f34838ca4dcd60b48506e503cc58e7310dcd4cbed07f27f2dc96`. The runtime is not uploaded to our releases. The launcher retains the upstream distribution's license material, including `misc/licenses.zip`, `jre/legal` and notices inside individual JARs. The PDFBox and JNA JARs used by the build are not included in the output.
 
 FolioDesk source matching the executable is provided in the ZIP under `source/` and in the [public repository](https://github.com/NNNNNNAAAAAA/FolioDesk) at the release tag. The application is provided under the accompanying EPL-1.0, including its warranty disclaimer and limitation of liability. This project makes no warranties on behalf of upstream contributors. The Windows .NET Framework is a system prerequisite.
 

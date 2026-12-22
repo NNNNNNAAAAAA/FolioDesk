@@ -16,14 +16,19 @@ $javac = Join-Path $JdkHome 'bin\javac.exe'
 $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 foreach ($d in @($dist, $classes)) { [void][IO.Directory]::CreateDirectory($d) }
 
-# PDFBox is used only as a compile-time dependency here.
+# JNA and PDFBox are used only as a compile-time dependency here.
 $pdf = Join-Path $build 'pdfbox-2.0.35.jar'
 if (!(Test-Path -LiteralPath $pdf)) {
     Invoke-WebRequest 'https://repo.maven.apache.org/maven2/org/apache/pdfbox/pdfbox/2.0.35/pdfbox-2.0.35.jar' -OutFile $pdf
 }
 if ((Get-FileHash $pdf).Hash -ne '76C38618DA608EF947538C60E0214F5ADBF8B047973D6E32DA23FCB82CBAB11B') { throw 'Unexpected PDFBox checksum' }
+$jna = Join-Path $build 'jna-3.2.7.jar'
+if (!(Test-Path -LiteralPath $jna)) {
+    Invoke-WebRequest 'https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/3.2.7/jna-3.2.7.jar' -OutFile $jna
+}
+if ((Get-FileHash $jna).Hash -ne '722B31D0C8B14A7E7E24F332C88E7DC658C1703F7E03813670B9CC89CE795606') { throw 'Unexpected JNA checksum' }
 $javaFiles = @(Get-ChildItem -LiteralPath $src -Filter '*.java' -File | ForEach-Object { $_.FullName })
-& $javac -encoding UTF-8 -proc:none -source 8 -target 8 -cp $pdf -d $classes @javaFiles
+& $javac -encoding UTF-8 -proc:none -source 8 -target 8 -cp "$pdf;$jna" -d $classes @javaFiles
 if ($LASTEXITCODE -ne 0) { throw 'Compilation failed' }
 Copy-Item -LiteralPath (Join-Path $src 'DeskOCR.ps1') -Destination $classes
 $info = Join-Path $work 'BuildInfo.cs'
