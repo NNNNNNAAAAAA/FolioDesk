@@ -10,8 +10,8 @@ import javax.swing.plaf.basic.*;
 
 /** Modal settings editor. Changes are checked before saving or restarting the JVM. */
 public class DeskSettings extends DeskUI {
-    static final String[] tabs = {"目录与规则", "自动更新", "存储与资源", "中文搜索", "文字识别", "外观与布局", "快捷键与后台"};
-    static final String[] desc = {"选择要检索的本地目录，并缩小文件范围。", "仅在搜索窗口打开时运行，不添加 Windows 启动项。", "为当前资料库设置空间保护，限制 Java 堆内存。", "选择分词方式和默认查询模式。", "使用本机 Windows OCR，图片和文字留在本机。", "调整搜索窗口的主题、文字和预览比例。", "无需切换窗口，直接唤醒 FolioDesk 搜索。"};
+    static final String[] tabs = {"目录与规则", "自动更新", "存储与资源", "搜索与打开", "文字识别", "外观与布局", "快捷键与后台"};
+    static final String[] desc = {"选择要检索的本地目录，并缩小文件范围。", "程序运行时可后台更新索引，不添加开机启动项。", "为当前资料库设置空间保护，限制 Java 堆内存。", "选择默认搜索模式、中文分词器和 PDF 阅读器。", "使用本机 Windows OCR，图片和文字留在本机。", "调整搜索窗口的主题、文字和预览比例。", "无需切换窗口，直接唤醒 FolioDesk 搜索。"};
     Config draft;
     JDialog box;
     JPanel pages;
@@ -39,7 +39,15 @@ public class DeskSettings extends DeskUI {
     JComboBox<String> preview;
     Toggle programUpdates;
     Toggle theme;
-    Toggle phrase;
+    JComboBox<String> searchChoice;
+    Toggle watch;
+    Toggle pdfJump;
+    JLabel editorPath;
+    JLabel usedText;
+    JLabel[] usage;
+    JTextArea activity;
+    JLabel pending;
+    Btn clearOcr;
     Toggle ocr;
 
     static class Section extends Btn {
@@ -134,6 +142,7 @@ public class DeskSettings extends DeskUI {
             Graphics2D a = (Graphics2D)g.create();
             aa(a);
             int y = (getHeight() - 24) / 2;
+            if (!isEnabled()) a.setComposite(AlphaComposite.SrcOver.derive(0.38f));
             a.setColor(isSelected() ? c(2644698, 4421352) : hint);
             a.fillRoundRect(2, y, 44, 24, 24, 24);
             a.setColor(Color.WHITE);
@@ -234,6 +243,8 @@ public class DeskSettings extends DeskUI {
         line.add(words);
         JPanel choice = new JPanel(new GridBagLayout());
         choice.setOpaque(false);
+        comp.getAccessibleContext().setAccessibleName(name);
+        comp.setToolTipText(hintText);
         choice.add(comp);
         line.add(choice, "East");
         r.add(line);
@@ -300,8 +311,110 @@ public class DeskSettings extends DeskUI {
         put(p, group, 154);
         entry(p, "只包含这些扩展名    ·    留空包含全部，例  pdf, docx, xlsx", include = field(draft.include));
         entry(p, "排除文件名或目录名    ·    逗号分隔，例  *.tmp, ~ $*, 缓存".replace("~ $", "~$"), exclude = field(draft.exclude));
+        JPanel policy = pane(6, 0);
+        policy.add(new Btn("查看文件类型统计", 1, this::typeSummary), "West");
+        Btn common = new Btn("添加常用规则", 1, () -> appendRules(Config.COMMON_EXCLUDES));
+        common.setToolTipText("排除常见依赖目录、缓存和临时文件    " + Config.COMMON_EXCLUDES);
+        policy.add(common, "East");
+        put(p, policy, 38);
         note(p, "移出只停止检索，保留原文件和已有索引。新增目录保存后需更新索引。");
         return p;
+    }
+
+    static JPanel formatRow(boolean selected, boolean header, String... columns) {
+        JPanel line = new JPanel(new GridLayout(1, columns.length, 6, 0));
+        line.setBorder(new EmptyBorder(0, 12, 0, 12));
+        line.setBackground(header ? bg : selected ? tint : paper);
+        for (int i = 0; i < columns.length; ++i) {
+            JLabel text = label(columns[i], header ? 12 : 13, !header && i == 0,
+                    header ? hint : selected ? blue : ink);
+            text.setHorizontalAlignment(i == 0 ? SwingConstants.LEFT : SwingConstants.RIGHT);
+            line.add(text);
+        }
+        return line;
+    }
+
+    void appendRules(String rules) {
+        Set<String> items = new LinkedHashSet<>();
+        for (String value : exclude.getText().split("[,，;；]"))
+            if (!value.trim().isEmpty()) items.add(value.trim());
+        for (String rule : rules.split(","))
+            if (!rule.isEmpty() && items.stream().noneMatch(rule::equalsIgnoreCase)) items.add(rule);
+        exclude.setText(String.join(",", items));
+        exclude.setCaretPosition(exclude.getText().length());
+    }
+
+    void typeSummary() {
+        JDialog dialog = new JDialog(box, "索引中的文件类型", true);
+        dialog.setDefaultCloseOperation(JDialog.DISPOSE_ON_CLOSE);
+        java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        dialog.addWindowListener(new WindowAdapter() {
+            @Override public void windowClosed(WindowEvent e) { cancelled.set(true); }
+        });
+        JPanel body = pane(0, 12);
+        body.setBorder(new EmptyBorder(18, 22, 18, 22));
+        body.setBackground(bg);
+        body.setOpaque(true);
+        JPanel top = pane(0, 6);
+        JLabel title = label("正在读取索引记录…", 17, true, ink);
+        top.add(title, "North");
+        top.add(label("按已生效的索引统计，不含文件名补查和 OCR。原文件大小不等于索引占用。", 12, false, hint));
+        body.add(top, "North");
+        JList<IndexBreakdown.Row> types = new JList<>();
+        types.setBackground(paper);
+        types.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        types.setFixedCellHeight(35);
+        types.setCellRenderer((list, r, i, selected, focused) -> formatRow(selected, false,
+            r.label(), String.format("%,d", r.count), String.format("%,d", r.names), r.sizeText()));
+        JPanel table = pane(0, 7);
+        table.add(formatRow(false, true, "文件类型", "记录数", "仅文件名", "原文件合计"), "North");
+        table.add(scroll(types));
+        body.add(table);
+        JPanel bottom = pane(0, 10);
+        bottom.add(label("添加排除规则后，需保存设置并更新索引。不会删除原文件。", 12, false, hint), "North");
+        JPanel buttons = row(8);
+        Btn add = new Btn("添加排除规则", 1, () -> {
+            IndexBreakdown.Row r = types.getSelectedValue();
+            if (r != null && !r.rule().isEmpty()) {
+                appendRules(r.rule());
+                dialog.dispose();
+                exclude.requestFocusInWindow();
+            }
+        });
+        add.setEnabled(false);
+        types.addListSelectionListener(event -> {
+            IndexBreakdown.Row r = types.getSelectedValue();
+            String rule = r == null ? "" : r.rule();
+            add.setEnabled(!rule.isEmpty());
+            add.setText(rule.isEmpty() ? "添加排除规则" : "排除 " + rule);
+        });
+        buttons.add(new Btn("关闭", 0, dialog::dispose));
+        buttons.add(add);
+        bottom.add(buttons, "East");
+        body.add(bottom, "South");
+        dialog.setContentPane(body);
+        dialog.getRootPane().registerKeyboardAction(e -> dialog.dispose(),
+                KeyStroke.getKeyStroke("ESCAPE"), JComponent.WHEN_IN_FOCUSED_WINDOW);
+        dialog.setSize(Math.min(700, box.getWidth() - 12), Math.min(540, box.getHeight() - 12));
+        dialog.setLocationRelativeTo(box);
+        worker.execute(() -> {
+            try {
+                java.util.List<IndexBreakdown.Row> rows = IndexBreakdown.scan(stale, cancelled::get);
+                SwingUtilities.invokeLater(() -> {
+                    if (cancelled.get()) return;
+                    types.setListData(rows.toArray(new IndexBreakdown.Row[0]));
+                    int n = rows.stream().mapToInt(r -> r.count).sum();
+                    title.setText(n == 0 ? "暂无可统计的记录，请先更新索引" :
+                            String.format("%,d 条索引记录    ·    %,d 组文件类型", n, rows.size()));
+                });
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() -> {
+                    if (!cancelled.get()) title.setText("未能读取索引，请检查目录后重试");
+                });
+            }
+        });
+        dialog.setVisible(true);
+        cancelled.set(true);
     }
 
     Toggle wakeEnabled;
@@ -369,7 +482,9 @@ public class DeskSettings extends DeskUI {
             opt(p, "FolioDesk   " + PortableUpdates.version(), "软件更新与下方的文件索引更新相互独立。", new Btn("检查应用更新", 1, () -> PortableUpdates.check(false)));
         }
         opt(p, "增量更新频率", "搜索或识别进行中时延后，单次只运行一项任务。", interval = pick(idx(draft.interval, 0, 15, 30, 60, 180, 360, 1440), "仅手动", "每 15 分钟", "每 30 分钟", "每小时", "每 3 小时", "每 6 小时", "每 24 小时"));
-        opt(p, "大表格预览上限", "超出后仍可使用默认程序打开。", preview = pick(idx(draft.preview, 1, 3, 5, 10), "1 MB", "3 MB", "5 MB", "10 MB"));
+        opt(p, "目录变化后更新", "变化稳定 1 分钟后更新，两次至少间隔 10 分钟。", watch = new Toggle(draft.watch));
+        note(p, "开启监控后，启动时也会检查上次退出期间的变动。定时更新可作为补充。");
+        opt(p, "大表格预览上限", "超出后仍可使用默认程序打开。", preview = pick(idx(draft.preview, 1, 3, 5, 10), "1 MiB", "3 MiB", "5 MiB", "10 MiB"));
         note(p, "后台更新会扫描目录变化。海量文件建议每 3 小时以上，或保持手动。");
         note(p, "更新时可在主窗口请求停止。正在解析的文件可能需要一些时间才能结束。");
         return p;
@@ -405,19 +520,98 @@ public class DeskSettings extends DeskUI {
         body.add(location);
         group.add(body);
         put(p, group, 94);
+        Card details = new Card(14, paper, edge, 14);
+        JPanel metrics = new JPanel(new GridLayout(2, 3, 10, 10));
+        metrics.setOpaque(false);
+        usage = new JLabel[6];
+        String[] parts = {"索引", "OCR 缓存", "临时文件", "设置与其他", "合计", "最少可用空间"};
+        for (int i = 0; i < parts.length; i++) {
+            JPanel cell = pane(0, 3);
+            cell.add(label(parts[i], 12, false, hint), "North");
+            cell.add(usage[i] = label("…", 15, true, i == 4 ? blue : ink));
+            metrics.add(cell);
+        }
+        details.add(metrics);
+        put(p, details, 131);
+        note(p, "统计当前生效的存储位置，含两种分词库。切换位置后原库保留。");
         opt(p, "Java 堆上限", "不含系统、渲染和独立 OCR 进程的内存。", memory = pick(idx(draft.memory, 768, 1024, 1400, 1792, 2048, 3072), "768 MB", "1,024 MB", "1,400 MB", "1,792 MB", "2,048 MB", "3,072 MB"));
-        opt(p, "索引空间保护", "包含所选位置下的分词库、缓存和临时文件。", limit = pick(idx(draft.limit, 256, 512, 1024, 2048, 4096, 8192), "256 MB", "512 MB", "1 GB", "2 GB", "4 GB", "8 GB"));
-        opt(p, "磁盘保留空间", "低于此值时请求停止写入，可能短时超出。", reserve = pick(idx(draft.reserve, 2, 5, 10, 12, 20, 30), "2 GB", "5 GB", "10 GB", "12 GB", "20 GB", "30 GB"));
-        note(p, "切换位置使用独立索引，原库保留。返回原位置可直接复用。");
+        opt(p, "索引空间保护", "包含所选位置下的分词库、缓存和临时文件。", limit = pick(idx(draft.limit, 256, 512, 1024, 2048, 4096, 8192), "256 MiB", "512 MiB", "1 GiB", "2 GiB", "4 GiB", "8 GiB"));
+        opt(p, "磁盘保留空间", "低于此值时请求停止写入，可能短时超出。", reserve = pick(idx(draft.reserve, 2, 5, 10, 12, 20, 30), "2 GiB", "5 GiB", "10 GiB", "12 GiB", "20 GiB", "30 GiB"));
+        pending = label("", 13, true, blue);
+        put(p, pending, 28);
+        activity = new JTextArea();
+        activity.setBackground(paper);
+        activity.setForeground(ink);
+        activity.setFont(font(12, false));
+        activity.setLineWrap(true);
+        activity.setEditable(false);
+        activity.setBorder(new EmptyBorder(10, 12, 10, 12));
+        put(p, scroll(activity), 159);
+        note(p, "仅保留最近 24 次更新摘要，不记录搜索词和文件名。");
         return p;
+    }
+
+    void loadUsage() {
+        worker.execute(() -> {
+            LibraryStatus.Usage u = new LibraryStatus.Usage();
+            boolean stopped = LibraryStatus.interrupted();
+            boolean canClear = new File(base, "ocr.gz").isFile();
+            SwingUtilities.invokeLater(() -> {
+                if (!box.isDisplayable()) return;
+                long[] values = {u.indexes, u.ocr, u.temp, u.other, u.total, u.free};
+                for (int i = 0; i < values.length; i++) usage[i].setText(LibraryStatus.size(values[i]));
+                indexSize = u.total;
+                usedText.setText("  " + LibraryStatus.size(u.total));
+                pending.setText(stopped ? "上次更新意外中断，请重新更新索引" : "最近的索引更新");
+                activity.setText(u.log.isEmpty() ? "还没有更新记录" : String.join("\n\n", u.log).replace('\t', '\n'));
+                activity.setCaretPosition(0);
+                clearOcr.setEnabled(canClear);
+                rail.repaint();
+            });
+        });
+    }
+
+    void chooseEditor() {
+        JFileChooser picker = new JFileChooser();
+        picker.setDialogTitle("选择本机 PDF-XChange Editor 的 PDFXEdit.exe");
+        picker.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter("PDFXEdit.exe", "exe"));
+        if (picker.showOpenDialog(box) != JFileChooser.APPROVE_OPTION) return;
+        try {
+            draft.pdfEditor = PdfOpen.editor(picker.getSelectedFile().getPath()).getPath();
+            showEditor();
+        } catch (IOException e) {
+            JOptionPane.showMessageDialog(box, e.getMessage());
+        }
+    }
+
+    void showEditor() {
+        editorPath.setText(draft.pdfEditor.isEmpty() ? "使用系统默认应用" : draft.pdfEditor);
+        editorPath.setToolTipText(" " + editorPath.getText());
+        pdfJump.setEnabled(!draft.pdfEditor.isEmpty());
     }
 
     JPanel languagePage() {
         JPanel p = stack();
         opt(p, "中文分词器", "标准按字切分，Ansj 使用中文词典分词。", analyzer = pick(draft.analyzer == 2 ? 1 : 0, "标准 · 当前推荐", "Ansj 中文分词"));
-        opt(p, "默认连续词组", "关闭后默认使用高级查询语法。", phrase = new Toggle(draft.phrase));
+        opt(p, "默认搜索模式", "也可在主窗口搜索框旁临时切换。", searchChoice = pick(draft.searchMode, MODES));
+        note(p, "精确片段适合词中编号、标点和跨行中文，会读取候选文件核对原文。");
         note(p, "不同分词器使用独立索引。首次切换后需更新索引，并会额外占用磁盘。");
-        note(p, "连续词组支持 OCR 文本与补充文件名。高级语法支持 AND、OR 和通配符。");
+        note(p, "连续词组与精确片段包含 OCR 和文件名补查。高级语法支持 AND、OR 和通配符。");
+        Card reader = new Card(14, paper, edge, 14);
+        JPanel body = pane(0, 6);
+        JPanel line = pane(5, 0);
+        line.add(label("PDF 打开方式", 14, true, ink));
+        JPanel options = row(6);
+        options.add(new Btn("系统默认", 0, () -> { draft.pdfEditor = ""; showEditor(); }));
+        options.add(new Btn("选择 PDF-XChange", 1, this::chooseEditor));
+        line.add(options, "East");
+        body.add(line, "North");
+        body.add(editorPath = label("", 12, false, hint));
+        reader.add(body);
+        put(p, reader, 94);
+        opt(p, "打开首个命中页", "使用 PDF-XChange 时按文字定位，未找到则正常打开。", pdfJump = new Toggle(draft.pdfJump));
+        showEditor();
+        note(p, "仅影响 FolioDesk。跳页检查前 300 页、50 MiB 以内的 PDF，最多等待 10 秒。");
         return p;
     }
 
@@ -427,8 +621,35 @@ public class DeskSettings extends DeskUI {
         opt(p, "识别语言", "使用已安装的 Windows 语言包。", language = pick(Arrays.asList("zh-Hans-CN", "en-US", "de-DE").indexOf(draft.language), "简体中文", "English", "Deutsch"));
         opt(p, "每个 PDF 识别页数", "从第一页开始，每次只渲染一页。", pageCount = pick(idx(draft.pages, 1, 3, 5, 10), "前 1 页", "前 3 页", "前 5 页", "前 10 页"));
         opt(p, "每次更新自动识别", "仅处理未缓存的图片及 PDF，单文件不超过 50 MB。", batch = pick(idx(draft.batch, 0, 2, 5, 10, 20), "仅手动", "最多 2 个", "最多 5 个", "最多 10 个", "最多 20 个"));
+        clearOcr = new Btn("清除 OCR 缓存", 0, this::removeCache);
+        clearOcr.setEnabled(false);
+        opt(p, "本地识别结果", "仅清除当前分词库的缓存，原件和索引保留。", clearOcr);
         note(p, "本地压缩缓存最多 1,000 项或 200 万字，每项最多 18,000 字。关闭后不参与检索。");
         return p;
+    }
+
+    void removeCache() {
+        if (JOptionPane.showConfirmDialog(box, "清除当前库的 OCR 缓存？以后需重新识别图片和扫描件。\n此操作立即生效，取消设置也无法恢复。",
+            "清除本机 OCR 缓存", JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE) != JOptionPane.OK_OPTION) return;
+        clearOcr.setEnabled(false);
+        ++request;
+        ++view;
+        querying = false;
+        hits.clear();
+        last = "";
+        showHits();
+        worker.execute(() -> {
+            try {
+                clearOcrCache();
+                indexSize = LibraryStatus.used();
+                SwingUtilities.invokeLater(() -> { stats(); if (box.isDisplayable()) loadUsage(); });
+            } catch (IOException e) {
+                SwingUtilities.invokeLater(() -> {
+                    clearOcr.setEnabled(true);
+                    JOptionPane.showMessageDialog(box, "缓存被占用或不可写，请稍后再试。");
+                });
+            }
+        });
     }
 
     JPanel look() {
@@ -456,7 +677,10 @@ public class DeskSettings extends DeskUI {
         draft.interval = num(interval, 0, 15, 30, 60, 180, 360, 1440);
         draft.preview = num(preview, 1, 3, 5, 10);
         draft.analyzer = num(analyzer, 0, 2);
-        draft.phrase = phrase.isSelected();
+        draft.searchMode = searchChoice.getSelectedIndex();
+        draft.phrase = draft.searchMode != Config.ADVANCED;
+        draft.watch = watch.isSelected();
+        draft.pdfJump = pdfJump.isSelected();
         draft.ocr = ocr.isSelected();
         draft.language = new String[]{"zh-Hans-CN", "en-US", "de-DE"}[language.getSelectedIndex()];
         draft.pages = num(pageCount, 1, 3, 5, 10);
@@ -485,12 +709,13 @@ public class DeskSettings extends DeskUI {
             box.dispose();
             cfg = draft;
             dark = cfg.dark;
-            exact = cfg.phrase;
-            readCache();
+            searchMode = cfg.searchMode;
+            worker.execute(DeskLibrary::readCache);
             schedule();
             hits.clear();
             last = "";
-            filter = 0;
+            filter = folderScope = age = 0;
+            notice = "";
             make();
             if (!input.getText().trim().isEmpty()) submit();
         } catch (Exception e) {
@@ -506,6 +731,7 @@ public class DeskSettings extends DeskUI {
         cards.show(pages, "" + n);
         heading.setText(tabs[n]);
         sub.setText(desc[n]);
+        if (n == 2 || n == 4) loadUsage();
     }
 
     DeskSettings() throws Exception {
@@ -533,8 +759,8 @@ public class DeskSettings extends DeskUI {
             put(rail, nav[i], 39);
         }
         rail.add(Box.createVerticalGlue());
-        put(rail, label("  本地索引占用", 12, false, hint), 25);
-        put(rail, label(String.format("  %.1f MB", indexSize / 1048576.0), 18, true, ink), 29);
+        put(rail, label("  本地存储占用", 12, false, hint), 25);
+        put(rail, usedText = label("  " + LibraryStatus.size(indexSize), 18, true, ink), 29);
         put(rail, new JComponent(){
 
             protected void paintComponent(Graphics g) {
@@ -548,7 +774,14 @@ public class DeskSettings extends DeskUI {
                 a.dispose();
             }
         }, 10);
-        all.add(rail, "West");
+        rail.setPreferredSize(new Dimension(157, rail.getLayout().preferredLayoutSize(rail).height));
+        JPanel railWrap = pane(0, 0);
+        railWrap.add(rail, "North");
+        JScrollPane menu = scroll(railWrap);
+        menu.getViewport().setBackground(bg);
+        menu.getVerticalScrollBar().setUnitIncrement(27);
+        menu.setPreferredSize(new Dimension(179, 100));
+        all.add(menu, "West");
         JPanel center = pane(0, 12);
         JPanel header = pane(0, 6);
         heading = label("", 21, true, ink);

@@ -188,9 +188,14 @@ internal static class Portable {
 
     static void Activate(string tag) {
         string tmp = Join(data, "active-" + Guid.NewGuid().ToString("N"));
-        File.WriteAllText(tmp, tag, new UTF8Encoding(false));
-        if (File.Exists(Pointer)) File.Replace(tmp, Pointer, null);
-        else File.Move(tmp, Pointer);
+        try {
+            File.WriteAllText(tmp, tag, new UTF8Encoding(false));
+            if (File.Exists(Pointer)) File.Replace(tmp, Pointer, null);
+            else File.Move(tmp, Pointer);
+        } finally {
+            try { if (File.Exists(tmp)) File.Delete(tmp); }
+            catch (IOException) {} catch (UnauthorizedAccessException) {}
+        }
     }
 
     static void Stage(string path, string tag, string digest, long size, Version installed) {
@@ -210,7 +215,14 @@ internal static class Portable {
             string next = Join(versions, tag);
             Check(!Directory.Exists(next), "该版本已存在。");
             Directory.Move(stage, next);
-            Activate(tag);
+            try { Activate(tag); }
+            catch {
+                // Only return the unpublished directory created by this invocation.
+                if (Directory.Exists(next) && !Directory.Exists(stage) &&
+                    (File.GetAttributes(next) & FileAttributes.ReparsePoint) == 0)
+                    Directory.Move(next, stage);
+                throw;
+            }
         } finally { Cleanup(tmp); }
     }
 
@@ -228,8 +240,10 @@ internal static class Portable {
             File.WriteAllText(stamp, Current.ToString());
             return "已是最新正式版  " + Current;
         }
-        if (File.Exists(Pointer) && File.ReadAllText(Pointer).Trim() == tag)
+        if (File.Exists(Pointer) && File.ReadAllText(Pointer).Trim() == tag) {
+            File.WriteAllText(stamp, tag);
             return "已准备好 " + tag + "，请退出后重新打开。";
+        }
         string name = "FolioDesk-" + candidate + "-windows-x64.zip";
         foreach (Dictionary<string,object> asset in (System.Collections.IEnumerable)release["assets"]) {
             if ((string)asset["name"] != name) continue;
@@ -338,18 +352,34 @@ internal static class Portable {
             engine = Join(root, "runtime-1.1.27");
 #if TESTING
             if (mode == "--test-update") {
-                root = Scratch(); data = Join(root,"data"); Directory.CreateDirectory(data);
-                string zip = args[1]; long size = new FileInfo(zip).Length;
-                string tag = "v"+Current;
-                bool rejected=false;
-                try { Stage(zip,tag,"sha256:wrong",size,new Version(0,0,0)); } catch (InvalidDataException) { rejected=true; }
-                Check(rejected && !File.Exists(Pointer), "Tampered ZIP accepted");
-                Stage(zip,tag,"sha256:"+Hash(zip),size,new Version(0,0,0));
-                Check(File.ReadAllText(Pointer)==tag, "Activation failed");
-                rejected=false;
-                try { Stage(zip,tag,"sha256:"+Hash(zip),size,Current); } catch (InvalidDataException) { rejected=true; }
-                Check(rejected,"Rollback accepted");
-                string scratch=root; root=here; Cleanup(scratch); return 0;
+                // Do not nest two staging directories below a long checkout path.
+                root = Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\');
+                string parent = root, scratch = Scratch();
+                try {
+                    root = scratch; data = Join(root,"data"); Directory.CreateDirectory(data);
+                    string zip = args[1]; long size = new FileInfo(zip).Length;
+                    string tag = "v"+Current, digest = "sha256:"+Hash(zip);
+                    bool rejected = false;
+                    try { Stage(zip,tag,"sha256:wrong",size,new Version(0,0,0)); }
+                    catch (InvalidDataException) { rejected=true; }
+                    Check(rejected && !File.Exists(Pointer), "Tampered ZIP accepted");
+                    // A blocked pointer must leave no orphan version that prevents a retry.
+                    Directory.CreateDirectory(Pointer);
+                    rejected = false;
+                    try { Stage(zip,tag,digest,size,new Version(0,0,0)); }
+                    catch (IOException) { rejected=true; }
+                    catch (UnauthorizedAccessException) { rejected=true; }
+                    Check(rejected && !Directory.Exists(Join(root,"versions",tag)) &&
+                          Directory.GetFiles(data, "active-*").Length == 0, "Failed activation left an orphan");
+                    Directory.Delete(Pointer);
+                    File.WriteAllText(Pointer, "v0.0.0");
+                    Stage(zip,tag,digest,size,new Version(0,0,0));
+                    Check(File.ReadAllText(Pointer)==tag, "Activation failed");
+                    rejected = false;
+                    try { Stage(zip,tag,digest,size,Current); } catch (InvalidDataException) { rejected=true; }
+                    Check(rejected,"Rollback accepted");
+                    return 0;
+                } finally { root=parent; Cleanup(scratch); }
             }
 #endif
             if (mode=="" && Redirect()) return 0;
@@ -359,8 +389,10 @@ internal static class Portable {
             if (!quiet && message!="") MessageBox.Show(message,"FolioDesk",MessageBoxButtons.OK,MessageBoxIcon.Information);
             return 0;
         } catch (Exception e) {
-            if (!quiet) MessageBox.Show(e.Message,"FolioDesk",MessageBoxButtons.OK,MessageBoxIcon.Warning);
-            else Console.Error.WriteLine(e.Message);
+            string detail = e is PathTooLongException ?
+                "路径过长。请退出后把便携文件夹移到更短的本地路径，保留 data 和 versions，再重试。" : e.Message;
+            if (!quiet) MessageBox.Show(detail,"FolioDesk",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+            else Console.Error.WriteLine(detail);
             return 1;
         }
     }

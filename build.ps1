@@ -5,6 +5,7 @@ param(
     [string]$JdkHome = $env:JAVA_HOME,
     [switch]$Test,
     [switch]$TestOcr,
+    [switch]$TestAll,
     [switch]$Start
 )
 $ErrorActionPreference = 'Stop'
@@ -20,18 +21,28 @@ if (!(Test-Path -LiteralPath $java) -or !(Test-Path -LiteralPath $javaw) -or
 $javac = if ($JdkHome) { Join-Path $JdkHome 'bin\javac.exe' } else { (Get-Command javac.exe -ErrorAction Stop).Source }
 $src = Join-Path $PSScriptRoot 'src'
 [void][IO.Directory]::CreateDirectory($out)
+$tests = @('Smoke')
+if ($TestAll) { $tests += @('FragmentSmoke', 'IndexSmoke', 'WorkflowSmoke') }
 $files = @(Get-ChildItem -LiteralPath $src -Filter '*.java' -File | ForEach-Object { $_.FullName })
-if ($Test -or $TestOcr) { $files += Join-Path $PSScriptRoot 'test\Smoke.java' }
+if ($Test -or $TestOcr -or $TestAll) {
+    foreach ($case in $tests) { $files += Join-Path $PSScriptRoot "test\$case.java" }
+}
 & $javac -encoding UTF-8 -proc:none -cp "$lib\*" -d $out @files
 if ($LASTEXITCODE -ne 0) { throw 'Compilation failed.' }
 Copy-Item -LiteralPath (Join-Path $src 'DeskOCR.ps1') -Destination $out -Force
 Write-Host 'Compiled FolioDesk.'
-if ($Test -or $TestOcr) {
+if ($Test -or $TestOcr -or $TestAll) {
     Push-Location -LiteralPath $engine
     try {
         $mode = if ($TestOcr) { 'ocr' } else { 'search' }
-        & $java '-Xmx768m' '-Xss2m' '-Djava.library.path=lib' -cp "$out;lib/*;lang" Smoke $mode
-        if ($LASTEXITCODE -ne 0) { throw 'Smoke test failed.' }
+        $scratch = Join-Path $PSScriptRoot ('build\checks-' + [guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($scratch)
+        foreach ($case in $tests) {
+            & $java '-Xmx768m' '-Xss2m' '-Djava.library.path=lib' "-Djava.io.tmpdir=$scratch" -cp "$out;lib/*;lang" $case $mode
+            if ($LASTEXITCODE -ne 0) { throw "$case failed." }
+            Write-Host "Passed $case"
+        }
+        Write-Host "Generated test files: $scratch"
     } finally { Pop-Location }
 }
 if ($Start) {

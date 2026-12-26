@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: EPL-1.0
+
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.Locale;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.concurrent.TimeUnit;
+import org.apache.pdfbox.pdmodel.PDDocument;
+
+/** The indexing worker owns at most one PDF renderer and one Windows OCR process. */
+final class OcrWorker implements Closeable {
+    static final int MAX_TEXT = 18000;
+    private static final long FILE_TIME = TimeUnit.MINUTES.toNanos(4);
+    private static final long PAGE_TIME = TimeUnit.SECONDS.toNanos(75);
+    private static final int MAX_OUTPUT = 2 * 1024 * 1024;
+    private final long started = System.nanoTime();
+    private final String language;
+    private final Path scratch;
+
+    private OcrWorker(String language) throws IOException {
+        if (!language.matches("[a-zA-Z0-9-]{2,40}")) throw new IOException("OCR 语言设置无效");
+        this.language = language;
+        scratch = Files.createTempDirectory(DeskLibrary.temp.toPath(), "foliodesk-ocr-");
+    }
+
+    static String recognize(File source, int pages, String language) throws Exception {
+        try (OcrWorker worker = new OcrWorker(language)) {
+            if (source.getName().toLowerCase(Locale.ROOT).endsWith(".pdf")) return worker.pdf(source, pages);
+            return worker.image(source);
+        }
+    }
+
+    @Override public void close() throws IOException {
+        // Windows may hold an image briefly after its reader has exited. Only clear
+        // regular files in this run's private folder. Never recurse or follow links.
+        for (int attempt = 0;; attempt++) {
+            try {
+                BasicFileAttributes a = Files.readAttributes(scratch, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                if (!a.isDirectory() || a.isOther() || a.isSymbolicLink())
+                    throw new IOException("OCR 临时目录已改变，已停止清理。");
+                try (DirectoryStream<Path> entries = Files.newDirectoryStream(scratch)) {
+                    for (Path path : entries)
+                        if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) Files.deleteIfExists(path);
+                }
+                Files.deleteIfExists(scratch);
+                return;
+            } catch (FileSystemException e) {
+                if (attempt >= 8) throw e;
+                try { Thread.sleep(100); }
+                catch (InterruptedException stopped) { Thread.currentThread().interrupt(); throw e; }
+            }
+        }
+    }
+
+    private void checkDeadline(long phase) throws IOException {
+        DeskLibrary.check();
+        long now = System.nanoTime();
+        if (now - started >= FILE_TIME || now - phase >= PAGE_TIME) throw new IOException("OCR 超时，已停止当前文件");
+    }
+
+    private static void finish(Process process) throws Exception {
+        if (process.isAlive()) {
+            process.destroyForcibly();
+            if (!process.waitFor(5, TimeUnit.SECONDS)) throw new IOException("OCR 进程未能及时退出");
+        }
+        process.getInputStream().close();
+        process.getErrorStream().close();
+        process.getOutputStream().close();
+    }
+
+    private String pdf(File source, int pages) throws Exception {
+        String java = new File(System.getProperty("java.home"), "bin/java.exe").getCanonicalPath();
+        File pdfJar = new File(PDDocument.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        String cp = DeskStart.classes().getPath() + File.pathSeparator + new File(pdfJar.getParentFile(), "*");
+        // Reuse only PDFBox's small system-font catalog, never rendered pages.
+        Path fonts = DeskLibrary.base.toPath();
+        Path catalog = fonts.resolve(".pdfbox.cache");
+        if (Files.exists(catalog, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(catalog, LinkOption.NOFOLLOW_LINKS))
+            fonts = scratch;
+        ProcessBuilder command = new ProcessBuilder(java, "-Xmx192m", "-Djava.awt.headless=true",
+                "-Djava.io.tmpdir=" + scratch, "-Dpdfbox.fontcache=" + fonts,
+                "-cp", cp, "OcrPage");
+        Path ready = scratch.resolve(OcrPage.READY);
+        byte[] discard = new byte[8192];
+        int output = 0;
+        StringBuilder text = new StringBuilder();
+        long phase = System.nanoTime();
+        Process renderer = command.directory(DeskLibrary.temp).redirectErrorStream(true).start();
+        try (DataOutputStream input = new DataOutputStream(renderer.getOutputStream())) {
+            input.writeUTF(source.getCanonicalPath());
+            input.writeInt(pages);
+            input.flush();
+            int received = 0;
+            while (!renderer.waitFor(100, TimeUnit.MILLISECONDS)) {
+                checkDeadline(phase);
+                InputStream messages = renderer.getInputStream();
+                while (messages.available() > 0) {
+                    int n = messages.read(discard);
+                    if (n < 0) break;
+                    output += n;
+                    if (output > MAX_OUTPUT) throw new IOException("PDF 渲染输出过大");
+                }
+                if (!Files.isRegularFile(ready, LinkOption.NOFOLLOW_LINKS)) continue;
+                if (received >= pages) throw new IOException("PDF 渲染页数异常");
+                if (received++ > 0) text.append('\f');
+                text.append(image(ready.toFile()));
+                Files.delete(ready);
+                input.write(text.length() >= MAX_TEXT ? 0 : 1);
+                input.flush();
+                phase = System.nanoTime();
+            }
+            checkDeadline(phase);
+            switch (renderer.exitValue()) {
+                case OcrPage.LOCKED: throw new IOException("此 PDF 已加密或限制文本提取");
+                case OcrPage.NO_MEMORY: throw new IOException("此 PDF 渲染超出内存保护值");
+                case 0:
+                    if (received > 0) {
+                        String value = truncate(text.toString());
+                        return value.trim().isEmpty() ? "" : value;
+                    }
+                    break;
+                default: break;
+            }
+            throw new IOException("无法渲染 PDF，请检查文件是否损坏。");
+        } finally {
+            finish(renderer);
+        }
+    }
+
+    private static String truncate(String value) {
+        if (value.length() <= MAX_TEXT) return value;
+        int n = Character.isHighSurrogate(value.charAt(MAX_TEXT - 1)) ? MAX_TEXT - 1 : MAX_TEXT;
+        return value.substring(0, n);
+    }
+
+    private String image(File source) throws Exception {
+        DeskLibrary.check();
+        String exe = System.getenv("SystemRoot") + "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+        String script = new File(DeskStart.classes(), "DeskOCR.ps1").getCanonicalPath();
+        ProcessBuilder command = new ProcessBuilder(exe, "-NoLogo", "-NoProfile", "-NonInteractive",
+                "-WindowStyle", "Hidden", "-File", script, "-Language", language);
+        long phase = System.nanoTime();
+        Process proc = command.directory(DeskLibrary.temp).redirectErrorStream(true).start();
+        try {
+            // Send the local path on stdin so command lines don't reveal document names.
+            try (OutputStream stdin = proc.getOutputStream()) {
+                stdin.write((source.getCanonicalPath() + "\n").getBytes(StandardCharsets.UTF_8));
+            }
+            ByteArrayOutputStream text = new ByteArrayOutputStream();
+            InputStream stdout = proc.getInputStream();
+            byte[] buffer = new byte[8192];
+            boolean done;
+            do {
+                done = proc.waitFor(100, TimeUnit.MILLISECONDS);
+                checkDeadline(phase);
+                while (done || stdout.available() > 0) {
+                    int n = stdout.read(buffer);
+                    if (n < 0) break;
+                    if (text.size() + n > MAX_OUTPUT) throw new IOException("OCR 输出超过保护值");
+                    text.write(buffer, 0, n);
+                }
+            } while (!done);
+            if (proc.exitValue() == 21) throw new IOException("OCR 语言包不可用，请检查 Windows 语言设置。");
+            if (proc.exitValue() == 22) throw new IOException("图片像素尺寸超过 OCR 保护值。");
+            if (proc.exitValue() != 0) throw new IOException("识别失败，请检查图片及 Windows OCR 组件。");
+            String data = text.toString("UTF-8").replace("\f", "\n").trim();
+            return truncate(data.replaceAll("(?<=\\p{IsHan})[ \\t]+(?=\\p{IsHan})", ""));
+        } finally {
+            finish(proc);
+        }
+    }
+}

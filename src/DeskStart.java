@@ -34,9 +34,15 @@ public class DeskStart extends EngineBridge {
         String wakeKey = "F";
         boolean ocr = false;
         boolean phrase = true;
+        static final int PHRASE = 0, FRAGMENT = 1, ADVANCED = 2;
+        int searchMode = PHRASE;
+        boolean watch = false;
+        String pdfEditor = "";
+        boolean pdfJump = true;
+        static final String COMMON_EXCLUDES = ".git,.svn,node_modules,__pycache__,.venv,~$*,*.tmp,*.partial,*.crdownload";
         String family = "Microsoft YaHei UI";
         String include = "";
-        String exclude = "";
+        String exclude = COMMON_EXCLUDES;
         String language = "zh-Hans-CN";
         Pattern allow;
         Pattern deny;
@@ -53,8 +59,10 @@ public class DeskStart extends EngineBridge {
         }
 
         int val(String k, int d, int lo, int hi) {
-            int v = Integer.parseInt(get(k, d + ""));
-            return v < lo || v > hi ? d : v;
+            try {
+                int v = Integer.parseInt(get(k, d + ""));
+                return v < lo || v > hi ? d : v;
+            } catch (NumberFormatException e) { return d; }
         }
 
         static Config load() throws Exception {
@@ -85,8 +93,12 @@ public class DeskStart extends EngineBridge {
             dark = Boolean.parseBoolean(get("dark", "true"));
             ocr = Boolean.parseBoolean(get("ocr", "false"));
             phrase = Boolean.parseBoolean(get("phrase", "true"));
+            searchMode = val("searchMode", phrase ? PHRASE : ADVANCED, PHRASE, ADVANCED);
+            watch = Boolean.parseBoolean(get("watch", "false"));
+            pdfEditor = get("pdfEditor", "");
+            pdfJump = Boolean.parseBoolean(get("pdfJump", "true"));
             include = get("include", "");
-            exclude = get("exclude", "");
+            exclude = get("exclude", p.isEmpty() ? COMMON_EXCLUDES : "");
             language = get("language", "zh-Hans-CN");
             family = get("family", "Microsoft YaHei UI");
             store = get("store", "").isEmpty() ? home : new File(get("store", home.toString()));
@@ -157,14 +169,17 @@ public class DeskStart extends EngineBridge {
         }
 
         void save() throws Exception {
-            String[] keys = {"wakeEnabled", "closeToTray", "wakeMods", "wakeKey", "programUpdates", "memory", "limit", "reserve", "interval", "analyzer", "scale", "layout", "pages", "batch", "preview", "dark", "ocr", "phrase", "include", "exclude", "language", "family", "store", "roots"};
-            Object[] vals = {wakeEnabled, closeToTray, wakeMods, wakeKey, programUpdates, memory, limit, reserve, interval, analyzer, scale, layout, pages, batch, preview, dark, ocr, phrase, include, exclude, language, family, store.equals(home) ? "" : store, roots()};
+            phrase = searchMode != ADVANCED;
+            String[] keys = {"searchMode", "watch", "pdfEditor", "pdfJump", "wakeEnabled", "closeToTray", "wakeMods", "wakeKey", "programUpdates", "memory", "limit", "reserve", "interval", "analyzer", "scale", "layout", "pages", "batch", "preview", "dark", "ocr", "phrase", "include", "exclude", "language", "family", "store", "roots"};
+            Object[] vals = {searchMode, watch, pdfEditor, pdfJump, wakeEnabled, closeToTray, wakeMods, wakeKey, programUpdates, memory, limit, reserve, interval, analyzer, scale, layout, pages, batch, preview, dark, ocr, phrase, include, exclude, language, family, store.equals(home) ? "" : store, roots()};
             for (int i = 0; i < keys.length; i++) p.setProperty(keys[i], "" + vals[i]);
             File tmp = File.createTempFile("settings-", ".tmp", home);
-            try (final OutputStream out = new FileOutputStream(tmp);) {
-                p.store(out, "FolioDesk");
-            }
-            Files.move(tmp.toPath(), conf.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            try {
+                try (OutputStream out = new FileOutputStream(tmp)) {
+                    p.store(out, "FolioDesk");
+                }
+                Files.move(tmp.toPath(), conf.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally { Files.deleteIfExists(tmp.toPath()); }
         }
 
         boolean structural(Config b) {

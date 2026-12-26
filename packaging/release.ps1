@@ -16,7 +16,12 @@ $javac = Join-Path $JdkHome 'bin\javac.exe'
 $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 foreach ($d in @($dist, $classes)) { [void][IO.Directory]::CreateDirectory($d) }
 
-# JNA and PDFBox are used only as a compile-time dependency here.
+# The verified upstream runtime supplies these libraries at run time.
+$lucene = Join-Path $build 'lucene-core-6.6.3.jar'
+if (!(Test-Path -LiteralPath $lucene)) {
+    Invoke-WebRequest 'https://repo.maven.apache.org/maven2/org/apache/lucene/lucene-core/6.6.3/lucene-core-6.6.3.jar' -OutFile $lucene
+}
+if ((Get-FileHash $lucene).Hash -ne 'F2ED4B162B1A11678B6299983341BFA6A66A6F47B05A75A801B29057D457E53A') { throw 'Unexpected Lucene checksum' }
 $pdf = Join-Path $build 'pdfbox-2.0.35.jar'
 if (!(Test-Path -LiteralPath $pdf)) {
     Invoke-WebRequest 'https://repo.maven.apache.org/maven2/org/apache/pdfbox/pdfbox/2.0.35/pdfbox-2.0.35.jar' -OutFile $pdf
@@ -28,7 +33,7 @@ if (!(Test-Path -LiteralPath $jna)) {
 }
 if ((Get-FileHash $jna).Hash -ne '722B31D0C8B14A7E7E24F332C88E7DC658C1703F7E03813670B9CC89CE795606') { throw 'Unexpected JNA checksum' }
 $javaFiles = @(Get-ChildItem -LiteralPath $src -Filter '*.java' -File | ForEach-Object { $_.FullName })
-& $javac -encoding UTF-8 -proc:none -source 8 -target 8 -cp "$pdf;$jna" -d $classes @javaFiles
+& $javac -encoding UTF-8 -proc:none -source 8 -target 8 -cp "$pdf;$jna;$lucene" -d $classes @javaFiles
 if ($LASTEXITCODE -ne 0) { throw 'Compilation failed' }
 Copy-Item -LiteralPath (Join-Path $src 'DeskOCR.ps1') -Destination $classes
 $info = Join-Path $work 'BuildInfo.cs'
@@ -40,12 +45,17 @@ $launcher = Join-Path $PSScriptRoot 'Portable.cs'
 $exe = Join-Path $bundle 'FolioDesk.exe'
 & $csc @opts /target:winexe "/out:$exe" $launcher $info
 if ($LASTEXITCODE -ne 0) { throw 'Windows launcher compilation failed' }
-foreach ($doc in @('LICENSE','README.md','THIRD_PARTY.md')) { Copy-Item -LiteralPath (Join-Path $root $doc) -Destination $bundle }
+foreach ($doc in @('LICENSE','THIRD_PARTY.md')) { Copy-Item -LiteralPath (Join-Path $root $doc) -Destination $bundle }
 foreach ($doc in @('VERSION','START.txt')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $doc) -Destination $bundle }
 # Include the corresponding FolioDesk source and its build recipe; never copy the workspace.
 $source = Join-Path $bundle 'source'
-foreach ($d in @('src','test','packaging')) { [void][IO.Directory]::CreateDirectory((Join-Path $source $d)) }
-foreach ($path in @('build.ps1','README.md','THIRD_PARTY.md','LICENSE','src\DeskOCR.ps1','test\Smoke.java',
+foreach ($d in @('src','test','packaging','docs')) { [void][IO.Directory]::CreateDirectory((Join-Path $source $d)) }
+# Both README copies reference the same synthetic demo. Never package a desktop capture.
+$readme = [IO.File]::ReadAllText((Join-Path $root 'README.md')).Replace('(docs/search.png)', '(source/docs/search.png)')
+[IO.File]::WriteAllText((Join-Path $bundle 'README.md'), $readme)
+foreach ($path in @('build.ps1','README.md','docs\search.png','THIRD_PARTY.md','LICENSE','src\DeskOCR.ps1','test\Smoke.java',
+    'test\IndexSmoke.java', 'test\FragmentSmoke.java', 'test\WorkflowSmoke.java',
+    'test\Acceptance.java', 'test\AcceptanceCorpus.java', 'test\acceptance.ps1',
     'packaging\Portable.cs','packaging\VERSION','packaging\START.txt','packaging\release.ps1','packaging\RELEASE.md')) {
     Copy-Item -LiteralPath (Join-Path $root $path) -Destination (Join-Path $source $path)
 }

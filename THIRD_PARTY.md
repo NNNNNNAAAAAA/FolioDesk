@@ -5,8 +5,10 @@ FolioDesk is an independently developed front end for the open-source DocFetcher
 | Component used at runtime | Role and origin | License information |
 | --- | --- | --- |
 | DocFetcher 1.1.27, Windows x64 portable | Search and indexing engine. [Official downloads](https://docfetcher.sourceforge.io/download/) · [Upstream source](https://sourceforge.net/p/docfetcher/code/ci/master/tree/) | [DocFetcher EPL licensing guidance](https://sourceforge.net/p/docfetcher/wiki/License/) |
-| Apache Lucene 6.6.3 | Index access through the DocFetcher distribution | [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) |
-| Apache PDFBox 2.0.35 | Rendering PDF pages locally for OCR | [Project and license](https://pdfbox.apache.org/) · Apache License 2.0 |
+| Apache Lucene 6.6.3 | Read-only candidate lookup and index statistics using Lucene Core supplied with DocFetcher | [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) |
+| Apache PDFBox 2.0.35 | Rendering PDF pages for OCR, locating text and producing synthetic test fixtures | [Project and license](https://pdfbox.apache.org/) · Apache License 2.0 |
+| Apache POI 3.17 | Test fixtures for Office documents, supplied by the DocFetcher distribution | [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). See `poi/LICENSE` and the JARs' `META-INF/NOTICE`. |
+| PDF-XChange Editor | Optional local viewer launched through [documented command-line arguments](https://help.pdf-xchange.com/pdfxe10/command-line-options_ed.html) | Separately installed proprietary software. No viewer code, installer or SDK is included. |
 | Ansj 5.1.2 and Lucene integration | Optional Chinese tokenization through DocFetcher | See the upstream distribution's `misc/licenses.zip`, including `ansj/LICENSE.txt` (Apache License 2.0), and the applicable notices in each artifact. |
 | Java Native Access (JNA) 3.2.7 | Windows hotkey registration and window activation via the existing DocFetcher runtime | See `jna/LICENSE` in the upstream `misc/licenses.zip` and the notices in the JAR. |
 | Java runtime supplied with DocFetcher | Launches the desktop application | See the runtime's `legal` directory for module-specific terms and notices. |
@@ -14,7 +16,7 @@ FolioDesk is an independently developed front end for the open-source DocFetcher
 
 ## Portable distribution boundary
 
-The launcher retrieves the publisher's original archive directly on the end user's computer or accepts the same archive locally. The package is pinned to [DocFetcher 1.1.27 Windows x64 portable](https://sourceforge.net/projects/docfetcher/files/docfetcher/1.1.27/DocFetcher-1.1.27-Windows-64bit-Portable.zip/download), SHA-256 `ae76d2070f15f34838ca4dcd60b48506e503cc58e7310dcd4cbed07f27f2dc96`. The runtime is not uploaded to our releases. The launcher retains the upstream distribution's license material, including `misc/licenses.zip`, `jre/legal` and notices inside individual JARs. The PDFBox and JNA JARs used by the build are not included in the output.
+The launcher retrieves the publisher's original archive directly on the end user's computer or accepts the same archive locally. The package is pinned to [DocFetcher 1.1.27 Windows x64 portable](https://sourceforge.net/projects/docfetcher/files/docfetcher/1.1.27/DocFetcher-1.1.27-Windows-64bit-Portable.zip/download), SHA-256 `ae76d2070f15f34838ca4dcd60b48506e503cc58e7310dcd4cbed07f27f2dc96`. The runtime is not uploaded to our releases. The launcher retains the upstream distribution's license material, including `misc/licenses.zip`, `jre/legal` and notices inside individual JARs. The release build downloads checksum-pinned PDFBox 2.0.35, JNA 3.2.7 and Lucene Core 6.6.3 from Maven Central for compilation only. These JARs are excluded from the output. The acceptance tools use the libraries already present in the separately obtained engine. Synthetic test documents and search results are generated locally.
 
 FolioDesk source matching the executable is provided in the ZIP under `source/` and in the [public repository](https://github.com/NNNNNNAAAAAA/FolioDesk) at the release tag. The application is provided under the accompanying EPL-1.0, including its warranty disclaimer and limitation of liability. This project makes no warranties on behalf of upstream contributors. The Windows .NET Framework is a system prerequisite.
 

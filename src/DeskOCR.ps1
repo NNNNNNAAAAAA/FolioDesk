@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: EPL-1.0
 param([string]$Source,[string]$Language)
 $ErrorActionPreference='Stop'
+if (!$Source) {
+ [Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
+ $Source=[Console]::ReadLine()
+}
+if (!$Source) { throw 'No input image' }
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null=[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]
@@ -15,10 +20,12 @@ function Wait-WinOperation($operation,[type]$type){
  $task.GetAwaiter().GetResult()
 }
 $engine=[Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new($Language))
-if(!$engine){throw 'OCR language missing'}
+if(!$engine){exit 21}
 function Read-LocalImage($stream){
  $decoder=Wait-WinOperation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
- $scale=[Math]::Min(1.0,2300.0/[Math]::Max($decoder.PixelWidth,$decoder.PixelHeight))
+ if (!$decoder.PixelWidth -or !$decoder.PixelHeight -or [long]$decoder.PixelWidth * $decoder.PixelHeight -gt 80000000) { exit 22 }
+ $max=[Math]::Min(2300,[int][Windows.Media.Ocr.OcrEngine]::MaxImageDimension)
+ $scale=[Math]::Min(1.0,$max/[Math]::Max($decoder.PixelWidth,$decoder.PixelHeight))
  $transform=New-Object Windows.Graphics.Imaging.BitmapTransform
  $transform.ScaledWidth=[Math]::Max(1,[int]($decoder.PixelWidth*$scale))
  $transform.ScaledHeight=[Math]::Max(1,[int]($decoder.PixelHeight*$scale))

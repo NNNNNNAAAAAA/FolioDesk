@@ -4,6 +4,8 @@
 !/.gitattributes
 !/LICENSE
 !/README.md
+!/docs/
+!/docs/search.png
 !/THIRD_PARTY.md
 !/build.ps1
 !/src/
@@ -11,6 +13,12 @@
 !/src/DeskOCR.ps1
 !/test/
 !/test/Smoke.java
+!/test/IndexSmoke.java
+!/test/FragmentSmoke.java
+!/test/WorkflowSmoke.java
+!/test/Acceptance.java
+!/test/AcceptanceCorpus.java
+!/test/acceptance.ps1
 !/.github/
 !/.github/workflows/
 !/.github/workflows/release.yml
