@@ -3,10 +3,8 @@
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
-import java.util.Locale;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.concurrent.TimeUnit;
-import org.apache.pdfbox.pdmodel.PDDocument;
 
 /** The indexing worker owns at most one PDF renderer and one Windows OCR process. */
 final class OcrWorker implements Closeable {
@@ -25,9 +23,13 @@ final class OcrWorker implements Closeable {
     }
 
     static String recognize(File source, int pages, String language) throws Exception {
+        return recognize(source, OcrPages.parse(source, "", pages), language);
+    }
+
+    static String recognize(File source, OcrPages pages, String language) throws Exception {
         try (OcrWorker worker = new OcrWorker(language)) {
-            if (source.getName().toLowerCase(Locale.ROOT).endsWith(".pdf")) return worker.pdf(source, pages);
-            return worker.image(source);
+            if (OcrPages.pdf(source)) return worker.pdf(source, pages);
+            return truncate(worker.image(source));
         }
     }
 
@@ -69,16 +71,15 @@ final class OcrWorker implements Closeable {
         process.getOutputStream().close();
     }
 
-    private String pdf(File source, int pages) throws Exception {
+    private String pdf(File source, OcrPages pages) throws Exception {
         String java = new File(System.getProperty("java.home"), "bin/java.exe").getCanonicalPath();
-        File pdfJar = new File(PDDocument.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-        String cp = DeskStart.classes().getPath() + File.pathSeparator + new File(pdfJar.getParentFile(), "*");
+        String cp = PdfOpen.pageClasspath();
         // Reuse only PDFBox's small system-font catalog, never rendered pages.
         Path fonts = DeskLibrary.base.toPath();
         Path catalog = fonts.resolve(".pdfbox.cache");
         if (Files.exists(catalog, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(catalog, LinkOption.NOFOLLOW_LINKS))
             fonts = scratch;
-        ProcessBuilder command = new ProcessBuilder(java, "-Xmx192m", "-Djava.awt.headless=true",
+        ProcessBuilder command = new ProcessBuilder(java, "-Xmx192m", "-Djava.awt.headless=true", "-XX:TieredStopAtLevel=1",
                 "-Djava.io.tmpdir=" + scratch, "-Dpdfbox.fontcache=" + fonts,
                 "-cp", cp, "OcrPage");
         Path ready = scratch.resolve(OcrPage.READY);
@@ -89,7 +90,8 @@ final class OcrWorker implements Closeable {
         Process renderer = command.directory(DeskLibrary.temp).redirectErrorStream(true).start();
         try (DataOutputStream input = new DataOutputStream(renderer.getOutputStream())) {
             input.writeUTF(source.getCanonicalPath());
-            input.writeInt(pages);
+            input.writeInt(pages.explicit ? -pages.numbers.length : pages.numbers.length);
+            if (pages.explicit) for (int page : pages.numbers) input.writeInt(page);
             input.flush();
             int received = 0;
             while (!renderer.waitFor(100, TimeUnit.MILLISECONDS)) {
@@ -102,23 +104,23 @@ final class OcrWorker implements Closeable {
                     if (output > MAX_OUTPUT) throw new IOException("PDF 渲染输出过大");
                 }
                 if (!Files.isRegularFile(ready, LinkOption.NOFOLLOW_LINKS)) continue;
-                if (received >= pages) throw new IOException("PDF 渲染页数异常");
+                if (received >= pages.numbers.length) throw new IOException("PDF 渲染页数异常");
                 if (received++ > 0) text.append('\f');
                 text.append(image(ready.toFile()));
                 Files.delete(ready);
-                input.write(text.length() >= MAX_TEXT ? 0 : 1);
+                if (text.length() > MAX_TEXT)
+                    throw new IOException("识别文字超过单文件保护值，请选择较少的 PDF 页。");
+                input.write(1);
                 input.flush();
                 phase = System.nanoTime();
             }
             checkDeadline(phase);
             switch (renderer.exitValue()) {
+                case OcrPage.PAGE_MISSING: throw new IOException("选择的页码超出此 PDF 的总页数，请检查页码。");
                 case OcrPage.LOCKED: throw new IOException("此 PDF 已加密或限制文本提取");
                 case OcrPage.NO_MEMORY: throw new IOException("此 PDF 渲染超出内存保护值");
                 case 0:
-                    if (received > 0) {
-                        String value = truncate(text.toString());
-                        return value.trim().isEmpty() ? "" : value;
-                    }
+                    if (received > 0 && (!pages.explicit || received == pages.numbers.length)) return text.toString();
                     break;
                 default: break;
             }
@@ -165,7 +167,7 @@ final class OcrWorker implements Closeable {
             if (proc.exitValue() == 22) throw new IOException("图片像素尺寸超过 OCR 保护值。");
             if (proc.exitValue() != 0) throw new IOException("识别失败，请检查图片及 Windows OCR 组件。");
             String data = text.toString("UTF-8").replace("\f", "\n").trim();
-            return truncate(data.replaceAll("(?<=\\p{IsHan})[ \\t]+(?=\\p{IsHan})", ""));
+            return data.replaceAll("(?<=\\p{IsHan})[ \\t]+(?=\\p{IsHan})", "");
         } finally {
             finish(proc);
         }

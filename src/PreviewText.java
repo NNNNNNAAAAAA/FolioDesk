@@ -22,8 +22,13 @@ final class PreviewText extends DeskLibrary {
             boolean hasOcr = cached != null && !cached.trim().isEmpty();
             if (h.time > 0 && h.time != f.lastModified())
                 return new PreviewText("文件已修改", "索引里的版本与原文件不同，请更新索引后重试。");
-            if (hasOcr && (h.ocrMatch || h.preview == null && (h.doc == null || h.kind == 5)))
-                return excerpt("OCR 文字", cached, term, null);
+            if (h.markup != null && (!h.ocrMatch || hasOcr)) {
+                PreviewText prepared = new PreviewText(h.source, h.markup.text.replace('\r', ' ').replace('\f', '\n'));
+                prepared.ranges.addAll(h.markup.ranges);
+                return prepared;
+            }
+            if (hasOcr && (h.ocrMatch || h.ocrPreview || h.preview == null && (h.doc == null || h.kind == 5)))
+                return recognized(f, term);
             if (h.preview != null) return excerpt(h.source, h.preview, term, null);
             if (h.doc == null || h.kind == 5)
                 return excerpt("文件名", h.name + "\n\n此格式仅显示名称和位置。", term, null);
@@ -36,11 +41,16 @@ final class PreviewText extends DeskLibrary {
                 List<?> engineRanges = (List<?>)call(hs, "getRanges");
                 return excerpt("正文预览", body, mode == Config.ADVANCED ? "" : term, engineRanges);
             }
-            if (hasOcr) return excerpt("OCR 文字", cached, term, null);
+            if (hasOcr) return recognized(f, term);
             return new PreviewText("正文预览", "没有可预览的正文。扫描件可试用下方 OCR 识别。");
         } catch (Exception | LinkageError | OutOfMemoryError e) {
             return new PreviewText("正文预览", "无法读取正文，文件可能受保护、已移动或格式不受支持。");
         }
+    }
+
+    private static PreviewText recognized(File file, String term) {
+        OcrView view = DeskLibrary.ocrView(file, term);
+        return excerpt(view.page > 0 ? "OCR 第 " + view.page + " 页" : "OCR 文字", view.text, term, null);
     }
 
     static PreviewText excerpt(String source, String original, String term, List<?> engine) {

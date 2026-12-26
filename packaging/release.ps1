@@ -55,6 +55,7 @@ $readme = [IO.File]::ReadAllText((Join-Path $root 'README.md')).Replace('(docs/s
 [IO.File]::WriteAllText((Join-Path $bundle 'README.md'), $readme)
 foreach ($path in @('build.ps1','README.md','docs\search.png','THIRD_PARTY.md','LICENSE','src\DeskOCR.ps1','test\Smoke.java',
     'test\IndexSmoke.java', 'test\FragmentSmoke.java', 'test\WorkflowSmoke.java',
+    'test\OcrSmoke.java', 'test\SearchSmoke.java', 'test\IndexSmoke13.java', 'test\WorkspaceSmoke.java',
     'test\Acceptance.java', 'test\AcceptanceCorpus.java', 'test\acceptance.ps1',
     'packaging\Portable.cs','packaging\VERSION','packaging\START.txt','packaging\release.ps1','packaging\RELEASE.md')) {
     Copy-Item -LiteralPath (Join-Path $root $path) -Destination (Join-Path $source $path)

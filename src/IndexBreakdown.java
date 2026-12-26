@@ -25,6 +25,12 @@ final class IndexBreakdown extends DeskLibrary {
         Row(String ext) { this.ext = ext; }
         String rule() { return SIMPLE.matcher(ext).matches() ? "*." + ext : ""; }
         String label() { return rule().isEmpty() ? ext : "." + ext; }
+        String suggestion() {
+            if (count < 3 || names != count || rule().isEmpty()) return "";
+            // Never suggest excluding documents merely because a parser failed.
+            // Restrict proposals to reproducible build products and scratch files.
+            return ext.matches("tmp|temp|bak|dmp|obj|pdb|pyc|class|part|cache|crdownload") ? rule() : "";
+        }
         String sizeText() {
             if (unknown == count) return "—";
             String size = bytes < 1024 ? bytes + " B" : LibraryStatus.size(bytes);
@@ -33,6 +39,10 @@ final class IndexBreakdown extends DeskLibrary {
     }
 
     static List<Row> scan(Set<String> stale, BooleanSupplier cancel) throws Exception {
+        return scan(stale, cancel, null);
+    }
+
+    static List<Row> scan(Set<String> stale, BooleanSupplier cancel, IndexDuplicates candidates) throws Exception {
         Map<String, Row> rows = new HashMap<>();
         for (Map.Entry<File, Object> e : active.entrySet()) {
             if (cancel.getAsBoolean()) throw new CancellationException();
@@ -40,7 +50,10 @@ final class IndexBreakdown extends DeskLibrary {
                  DirectoryReader reader = DirectoryReader.open(dir)) {
                 Bits live = MultiFields.getLiveDocs(reader);
                 for (int i = 0; i < reader.maxDoc(); i++) {
-                    if ((i & 127) == 0 && cancel.getAsBoolean()) throw new CancellationException();
+                    if ((i & 127) == 0) {
+                        if (cancel.getAsBoolean()) throw new CancellationException();
+                        IndexThrottle.poll();
+                    }
                     if (live != null && !live.get(i)) continue;
                     Document doc = reader.document(i, FIELDS);
                     String uid = doc.get("uid");
@@ -62,7 +75,10 @@ final class IndexBreakdown extends DeskLibrary {
                     try {
                         long length = Long.parseLong(doc.get("size"));
                         if (length < 0 || length > Long.MAX_VALUE - row.bytes) row.unknown++;
-                        else row.bytes += length;
+                        else {
+                            row.bytes += length;
+                            if (candidates != null) candidates.accept(file, length);
+                        }
                     } catch (NumberFormatException missing) { row.unknown++; }
                 }
             }

@@ -38,9 +38,10 @@ final class FragmentSearch extends DeskLibrary {
 
     static final class Result {
         final List<Match> matches = new ArrayList<>();
-        int scanned, checked, skipped;
+        int scanned, checked, skipped, reused;
         boolean truncated;
         String note = "";
+        Position next;
     }
 
     static final class Match {
@@ -49,21 +50,21 @@ final class FragmentSearch extends DeskLibrary {
         final long time, kb;
         final int start, end;
 
-        Match(File file, boolean filename, String text, int[] range) {
+        final SearchMatch markup;
+
+        Match(File file, SearchMatch markup) {
             path = file.getPath();
-            this.filename = filename;
+            this.markup = markup;
+            filename = markup.filename;
             time = file.lastModified();
             kb = (file.length() + 1023) / 1024;
-            int left = Math.max(0, range[0] - 360), right = Math.min(text.length(), range[1] + 1400);
-            if (left > 0 && Character.isLowSurrogate(text.charAt(left))) left--;
-            if (right < text.length() && Character.isLowSurrogate(text.charAt(right))) right++;
-            preview = (left > 0 ? "…" : "") + text.substring(left, right) + (right < text.length() ? "…" : "");
-            start = range[0] - left + (left > 0 ? 1 : 0);
-            end = start + range[1] - range[0];
+            preview = markup.text;
+            start = markup.ranges.get(0)[0];
+            end = markup.ranges.get(0)[1];
         }
     }
 
-    private static boolean han(int cp) {
+    static boolean han(int cp) {
         return cp >= 0x3000 && Character.UnicodeScript.of(cp) == Character.UnicodeScript.HAN;
     }
 
@@ -75,7 +76,7 @@ final class FragmentSearch extends DeskLibrary {
         int i = at;
         while (i < text.length() && i - at < 64) {
             char c = text.charAt(i);
-            if (c == '\r' || c == '\n' || c == '\f' || c == '\u2028' || c == '\u2029') line = true;
+            if (c == '\r' || c == '\n' || c == '\u2028' || c == '\u2029') line = true;
             else if (c != ' ' && c != '\t' && c != '\u3000') break;
             i++;
         }
@@ -89,11 +90,16 @@ final class FragmentSearch extends DeskLibrary {
 
     // One KMP table per query, reused over filenames and candidates. The ring
     // tracks original offsets even for supplementary characters and newlines.
-    private static final class Needle {
+    static final class Needle {
+        private final boolean sensitive, whole;
         final int[] chars, prefix, offsets;
         int length;
 
-        Needle(String term) {
+        Needle(String term) { this(term, false, false); }
+
+        Needle(String term, boolean sensitive, boolean whole) {
+            this.sensitive = sensitive;
+            this.whole = whole;
             chars = new int[term.length()];
             prefix = new int[term.length()];
             offsets = new int[term.length()];
@@ -101,7 +107,7 @@ final class FragmentSearch extends DeskLibrary {
                 if (Character.isWhitespace(term.charAt(i))) i = join(term, i);
                 int cp = term.codePointAt(i);
                 i += Character.charCount(cp);
-                chars[length++] = fold(cp);
+                chars[length++] = sensitive ? cp : fold(cp);
             }
             for (int i = 1, n = 0; i < length; i++) {
                 while (n > 0 && chars[i] != chars[n]) n = prefix[n - 1];
@@ -114,20 +120,32 @@ final class FragmentSearch extends DeskLibrary {
 
         int[] find(String text, int from, Runnable check) {
             if (length == 0) return null;
-            int ring = 0, matched = 0;
+            int ring = 0, matched = 0, steps = 0;
             for (int i = Math.max(0, from); i < text.length();) {
-                if (check != null && (i & 4095) == 0) check.run();
+                if (check != null && (++steps & 4095) == 0) check.run();
                 if (Character.isWhitespace(text.charAt(i))) i = join(text, i);
                 offsets[ring++] = i;
                 if (ring == length) ring = 0;
                 int cp = text.codePointAt(i);
                 i += Character.charCount(cp);
-                cp = fold(cp);
+                if (!sensitive) cp = fold(cp);
                 while (matched > 0 && cp != chars[matched]) matched = prefix[matched - 1];
-                if (cp == chars[matched] && ++matched == length) return new int[]{offsets[ring], i};
+                if (cp == chars[matched] && ++matched == length) {
+                    if (!whole || boundaries(text, offsets[ring], i)) return new int[]{offsets[ring], i};
+                    matched = prefix[matched - 1];
+                }
             }
             return null;
         }
+    }
+
+    private static boolean word(int cp) {
+        return cp == '_' || (!han(cp) && Character.isLetterOrDigit(cp));
+    }
+
+    static boolean boundaries(String text, int start, int end) {
+        return (start == 0 || !word(text.codePointAt(start)) || !word(text.codePointBefore(start)))
+            && (end == text.length() || !word(text.codePointBefore(end)) || !word(text.codePointAt(end)));
     }
 
     static int[] find(String text, String term, int from) {
@@ -250,40 +268,86 @@ final class FragmentSearch extends DeskLibrary {
         }
     }
 
+
+    /** A cursor contains no open handles or extracted text. The candidate bitset
+     * only has meaning for the exact same Lucene commit and configured roots. */
+    static final class Position {
+        final File root;
+        final List<File> order;
+        final long version;
+        final int id;
+        final BitSet ids;
+        final Map<File, String> pending;
+
+        Position(FragmentSearch run, File root, long version, int id, BitSet ids) {
+            this.root = root;
+            this.order = new ArrayList<>(run.roots.keySet());
+            this.version = version;
+            this.id = id;
+            this.ids = ids;
+            this.pending = new LinkedHashMap<>(run.pending);
+        }
+
+        static IllegalArgumentException expired() {
+            return new IllegalArgumentException("索引或目录已更新，请重新搜索。");
+        }
+    }
+
     private final Result result = new Result();
     private final Map<File, Match> found = new LinkedHashMap<>();
-    private final Needle needle;
+    private final Map<File, String> pending = new LinkedHashMap<>();
+    private final SearchQuery query;
     private final Plan plan;
     private final Set<String> stale;
     private final Map<File, Object> roots;
+    private final File requestedRoot;
     private final BooleanSupplier cancelled;
     private final IntConsumer progress;
-    private final int limit;
+    private final DeskSearch.Filter filter;
+    private final Map<File, String> ocr;
+    private final Set<File> seen;
+    private final int limit, allowance;
     private int percent = -1;
-    // Charge source sizes once per attempted candidate and use a cooperative
-    // deadline. A synchronous DocFetcher renderer may finish after the deadline.
-    private long remaining = MAX_BYTES, started;
+    private long remaining = MAX_BYTES;
+    private final long started = System.nanoTime();
     private FragmentSlides slides;
 
-    private FragmentSearch(String term, Set<String> stale, int limit, BooleanSupplier cancel,
-                           IntConsumer progress, File scope) {
-        // Restrict both the in-memory name scan and Lucene candidates before
-        // applying shared limits. An unindexed selection must never widen to all roots.
+    private FragmentSearch(SearchQuery query, Set<String> stale, int limit, BooleanSupplier cancel,
+                           IntConsumer progress, File scope, DeskSearch.Filter filter,
+                           Map<File, String> ocr, Set<File> seen, int allowance) {
+        this.requestedRoot = scope;
         if (scope == null) roots = active;
         else {
             Object index = active.get(scope);
             roots = index == null ? Collections.emptyMap() : Collections.singletonMap(scope, index);
         }
         this.stale = stale == null ? Collections.emptySet() : stale;
-        this.limit = Math.min(5000, Math.max(0, limit));
+        this.limit = Math.min(DeskSearch.LIMIT, Math.max(0, limit));
         this.cancelled = cancel;
         this.progress = progress;
-        needle = new Needle(term);
-        plan = new Plan(term, cfg.analyzer);
+        this.query = query;
+        this.filter = filter;
+        this.ocr = ocr;
+        this.seen = seen;
+        this.allowance = Math.min(allowance, MAX_CHECKS);
+        plan = new Plan(query.anchor, cfg.analyzer);
+    }
+
+    private void checkQuery() { poll(cancelled); }
+    private boolean expired() {
+        return System.nanoTime() - started > TimeUnit.SECONDS.toNanos(MAX_SECONDS);
+    }
+
+    private static final class Deadline extends RuntimeException {}
+
+    // Before the candidate set is ready there is no stable resume position.
+    private void checkPlanning() {
+        checkQuery();
+        if (expired()) throw new Deadline();
     }
 
     private void report(int value) {
-        poll(cancelled);
+        checkQuery();
         if (progress != null && value > percent) progress.accept(percent = value);
     }
 
@@ -292,29 +356,52 @@ final class FragmentSearch extends DeskLibrary {
         result.note = note;
     }
 
-    private File eligible(File root, String uid) {
-        if (uid == null || !uid.startsWith("file://")) return null;
-        File file = new File(uid.substring(7));
+    private boolean eligible(File file, File root) {
+        if (seen.contains(file) || stale.contains(file.getPath())) return false;
         try {
-            if (!file.toPath().startsWith(root.toPath()) || !valid(file.getPath())
-                    || stale.contains(file.getPath())) return null;
-            if (canRead(file)) return file;
+            // Cached OCR and filename-only records can predate the first index.
+            // Still enforce the configured roots, explicit scope and live path checks.
+            if (root != null && !file.toPath().startsWith(root.toPath())) return false;
+            if (requestedRoot != null && (!cfg.dirs.contains(requestedRoot)
+                    || !file.toPath().startsWith(requestedRoot.toPath()))) return false;
+            if (!valid(file.getPath())) return false;
+            if (canRead(file)) return filter == null || filter.accept(file, file.lastModified(), file.length());
         } catch (IOException | InvalidPathException | SecurityException ignored) {}
         result.skipped++;
-        return null;
+        return false;
     }
 
-    private void record(File file, boolean filename, String text, int[] range) {
+    private void record(File file, SearchMatch markup) {
+        if (markup == null) return;
         if (found.size() >= limit && !found.containsKey(file)) {
-            truncate("仅显示前 " + limit + " 条");
+            truncate("结果已达上限，请缩小检索范围");
         } else {
-            found.put(file, new Match(file, filename, text, range));
+            found.put(file, new Match(file, markup));
         }
     }
 
-    // DocFetcher already keeps the filename tree in memory. Look at names
-    // directly, including punctuation and files with no extracted body.
-    private void names() throws Exception {
+    // Exclusions and AND queries may need text from the same file. Defer these
+    // names/OCR entries until we have also seen their indexed body, if any.
+    private void metadata(File file, File root, String uid) {
+        if (found.containsKey(file) || pending.containsKey(file) || !eligible(file, root)) return;
+        boolean indexedRoot = root != null;
+        if (!indexedRoot && query.contextual) {
+            for (File dir : roots.keySet()) {
+                if (file.toPath().startsWith(dir.toPath())) { indexedRoot = true; break; }
+            }
+        }
+        if (query.contextual && indexedRoot) {
+            if (pending.size() >= DeskSearch.LIMIT) {
+                truncate("文件名或 OCR 待核验候选已达 " + DeskSearch.LIMIT + " 份，请缩小范围");
+                return;
+            }
+            pending.put(file, uid != null ? uid : "file://" + file.getPath().replace('\\', '/'));
+        } else {
+            record(file, query.evaluate(file, null, ocr.get(file), true, this::checkPlanning));
+        }
+    }
+
+    private void names(List<String> extras) throws Exception {
         Method getName = cls(M + "TreeNode").getMethod("getName");
         Method getId = cls(M + "Document").getMethod("getUniqueId");
         int rootNumber = 0;
@@ -322,17 +409,72 @@ final class FragmentSearch extends DeskLibrary {
             List<?> documents = (List<?>)call(call(e.getValue(), "getRootFolder"), "getDocumentsDeep");
             int n = 0;
             for (Object doc : documents) {
-                if ((n++ & 255) == 0) report((int)(20 * (rootNumber + (double)n / documents.size()) / roots.size()));
+                if ((n++ & 255) == 0) {
+                    checkPlanning();
+                    report((int)(20 * (rootNumber + (double)n / documents.size()) / roots.size()));
+                }
                 result.scanned++;
                 String name = (String)getName.invoke(doc);
-                int[] range = needle.find(name, 0);
-                if (range == null) continue;
-                File file = eligible(e.getKey(), (String)getId.invoke(doc));
-                if (file != null) record(file, true, name, range);
+                if (!query.probe(name, this::checkPlanning)) continue;
+                String uid = (String)getId.invoke(doc);
+                if (uid != null && uid.startsWith("file://")) metadata(new File(uid.substring(7)), e.getKey(), uid);
                 if (result.truncated) return;
             }
             rootNumber++;
         }
+        for (String row : extras) {
+            checkPlanning();
+            int tab = row.indexOf('\t');
+            if (tab <= 0) continue;
+            File f = new File(row.substring(0, tab));
+            if (query.probe(f.getName(), this::checkPlanning)) metadata(f, null, null);
+            if (result.truncated) return;
+        }
+        for (Map.Entry<File, String> entry : ocr.entrySet()) {
+            checkPlanning();
+            for (String page : entry.getValue().split("\f", -1)) {
+                if (query.probe(page, this::checkPlanning)) {
+                    metadata(entry.getKey(), null, null);
+                    break;
+                }
+            }
+            if (result.truncated) return;
+        }
+    }
+
+    private BitSet select(File root, DirectoryReader reader) throws IOException {
+        Bits live = MultiFields.getLiveDocs(reader);
+        BitSet ids;
+        if (plan.empty()) {
+            ids = new BitSet(reader.maxDoc());
+            for (int i = 0; i < reader.maxDoc(); i++) {
+                if ((i & 511) == 0) checkPlanning();
+                if (live == null || live.get(i)) ids.set(i);
+            }
+        } else {
+            ids = plan.candidates(reader, () -> { checkPlanning(); return false; });
+        }
+        for (Iterator<Map.Entry<File, String>> it = pending.entrySet().iterator(); it.hasNext();) {
+            checkPlanning();
+            Map.Entry<File, String> e = it.next();
+            File file = e.getKey();
+            if (!file.toPath().startsWith(root.toPath())) continue;
+            PostingsEnum docs = MultiFields.getTermDocsEnum(reader, "uid", new BytesRef(e.getValue()));
+            boolean present = false;
+            if (docs != null) {
+                for (int d = docs.nextDoc(); d != PostingsEnum.NO_MORE_DOCS; d = docs.nextDoc()) {
+                    if (live != null && !live.get(d)) continue;
+                    ids.set(d);
+                    present = true;
+                }
+            }
+            if (!present && eligible(file, root)) {
+                record(file, query.evaluate(file, null, ocr.get(file), true, this::checkPlanning));
+            }
+            it.remove();
+            if (result.truncated) break;
+        }
+        return ids;
     }
 
     // Avoid parsing large OOXML archives even when their compressed file looks
@@ -351,12 +493,46 @@ final class FragmentSearch extends DeskLibrary {
         return true;
     }
 
-    private void checkRead() {
-        poll(cancelled);
-        if (expired()) throw new CancellationException();
+    // Pause before reading the next eligible document. Finish an in-flight
+    // synchronous parser first; do not silently drop it on a deadline boundary.
+    // Only the current batch can hold parsed text, and only after an explicit
+    // duplicate inspection. Source-specific metadata, filenames and OCR never
+    // come from the donor. Re-read both copies before trusting a cached body.
+    private static final class Parsed {
+        final File file;
+        final Object config;
+        final String text;
+        Parsed(File f, Object config, String text) {
+            file = f;
+            this.config = config;
+            this.text = text;
+        }
     }
 
-    private void verify(File file, Document doc, Object config, String parser) throws Exception {
+    private final Map<String, Parsed> parsed = new HashMap<>();
+    private int retainedChars;
+
+    private String reuse(String key, File file, Object config, long length) {
+        Parsed old = parsed.get(key);
+        if (old == null || old.config != config || remaining < 2 * length) return null;
+        remaining -= 2 * length;
+        try {
+            if (IndexDuplicates.sameContent(old.file, file,
+                    () -> cancelled != null && cancelled.getAsBoolean())) {
+                result.reused++;
+                return old.text;
+            }
+        } catch (IOException | UnsupportedOperationException | SecurityException changed) {
+            checkQuery();
+        }
+        return null;
+    }
+
+    private String verify(File file, Document doc, Object config, String parser) throws Exception {
+        if (parser == null || parser.equals("FilenameParser")) {
+            if (query.contextual) record(file, query.evaluate(file, null, ocr.get(file), true, this::checkQuery));
+            return null;
+        }
         String name = file.getName();
         long length = file.length(), modified = file.lastModified();
         if (length > MAX_DOCUMENT || !Long.toString(length).equals(doc.get("size"))
@@ -364,76 +540,124 @@ final class FragmentSearch extends DeskLibrary {
                 || (parser.startsWith("MSExcel") && length > cfg.preview * MB)
                 || !SUPPORTED_PARSER.matcher(parser).matches() || !SUPPORTED_NAME.matcher(name).matches()) {
             result.skipped++;
-            return;
+            return null;
         }
-        if (result.checked >= MAX_CHECKS) { truncate("已核验 " + MAX_CHECKS + " 份候选"); return; }
-        if (length > remaining) { truncate("已达候选文件大小上限 128 MB"); return; }
+        if (result.checked >= allowance) return "本批已核验 " + result.checked + " 份候选";
+        if (length > remaining) return "本批候选文件大小已达上限 128 MB";
         result.checked++;
         remaining -= length;
         String body = null;
         if (parser.contains("2007") || parser.startsWith("OpenOffice")) {
             try (ZipFile zip = new ZipFile(file)) {
-                if (!smallArchive(zip)) { result.skipped++; return; }
-                if (parser.equals("MSPowerPoint2007Parser")
+                if (!smallArchive(zip)) { result.skipped++; return null; }
+                if (query.quickSlides && parser.equals("MSPowerPoint2007Parser")
                         && name.toLowerCase(Locale.ROOT).endsWith(".pptx")) {
-                    if (slides == null) slides = new FragmentSlides(this::checkRead);
-                    body = slides.match(zip, s -> needle.find(s, 0, this::checkRead) != null);
+                    if (slides == null) slides = new FragmentSlides(this::checkQuery);
+                    body = slides.match(zip, s -> query.probe(s, this::checkQuery));
                 }
             }
         }
-        checkRead();
+        checkQuery();
+        boolean partial = body != null;
+        String key = null;
+        if (body == null && !parser.equals("TextParser") && length > 0 && length <= 4 * MB) {
+            String group = IndexDuplicates.group(file);
+            if (group != null) {
+                key = parser + "/" + group;
+                body = reuse(key, file, config, length);
+            }
+        }
         if (body == null) body = (String)call(cls(M + "parse.ParseService"), "renderText", config, file, name, parser);
-        checkRead();
+        checkQuery();
         if (body == null || file.length() != length || file.lastModified() != modified || !canRead(file)) {
             result.skipped++;
-            return;
+            return null;
         }
-        int[] range = needle.find(body, 0, this::checkRead);
-        if (range != null) record(file, false, body, range);
+        if (key != null && !parsed.containsKey(key) && parsed.size() < 12 && !body.isEmpty()
+                && body.length() <= 262144 && retainedChars + body.length() <= 1048576) {
+            parsed.put(key, new Parsed(file, config, body));
+            retainedChars += body.length();
+        }
+        record(file, query.evaluate(file, body, ocr.get(file), partial, this::checkQuery));
+        return null;
     }
 
-    private boolean expired() {
-        if (System.nanoTime() - started <= TimeUnit.SECONDS.toNanos(MAX_SECONDS)) return false;
-        truncate("正文核验达到 " + MAX_SECONDS + " 秒");
-        return true;
-    }
-
-    private void bodies() throws Exception {
+    private void bodies(Position resume) throws Exception {
         int rootNumber = 0;
-        started = System.nanoTime();
         for (Map.Entry<File, Object> e : roots.entrySet()) {
+            File root = e.getKey();
+            if (resume != null && !resume.root.equals(root)) { rootNumber++; continue; }
             report(20 + 79 * rootNumber / roots.size());
             Object config = call(e.getValue(), "getConfig");
             try (Directory directory = (Directory)call(e.getValue(), "getLuceneDir");
                     DirectoryReader reader = DirectoryReader.open(directory)) {
-                BitSet ids = plan.candidates(reader, () -> {
-                    poll(cancelled);
-                    return expired();
-                });
+                int start = 0;
+                BitSet ids;
+                if (resume != null) {
+                    if (resume.version != reader.getVersion()) throw Position.expired();
+                    start = resume.id;
+                    ids = resume.ids;
+                    resume = null;
+                } else {
+                    ids = select(root, reader);
+                    if (result.truncated) return;
+                }
                 int processed = 0, target = Math.min(ids.cardinality(), MAX_CHECKS);
-                for (int id = ids.nextSetBit(0); id >= 0; id = ids.nextSetBit(id + 1)) {
+                for (int id = ids.nextSetBit(start); id >= 0; id = ids.nextSetBit(id + 1)) {
                     double fraction = Math.min(1, (double)processed++ / target);
                     report(20 + (int)(79 * (rootNumber + fraction) / roots.size()));
-                    if (expired()) return;
-                    Document doc = reader.document(id, FIELDS);
-                    String parser = doc.get("parser");
-                    if (parser == null || parser.equals("FilenameParser")) continue;
-                    File file = eligible(e.getKey(), doc.get("uid"));
-                    if (file == null) continue;
-                    try {
-                        verify(file, doc, config, parser);
-                    } catch (CancellationException ex) {
-                        throw ex;
-                    } catch (Exception ex) {
-                        // One inaccessible, encrypted or malformed document must
-                        // not discard the verified matches from all other files.
-                        result.skipped++;
+                    String stop = null;
+                    if (expired()) stop = "本批已达 " + MAX_SECONDS + " 秒";
+                    else {
+                        Document doc = reader.document(id, FIELDS);
+                        String uid = doc.get("uid");
+                        if (uid == null || !uid.startsWith("file://")) continue;
+                        File file = new File(uid.substring(7));
+                        if (!eligible(file, root)) continue;
+                        try {
+                            stop = verify(file, doc, config, doc.get("parser"));
+                        } catch (CancellationException | SearchRegex.Limit ex) {
+                            throw ex;
+                        } catch (Exception ex) {
+                            // Malformed or encrypted input is local to this candidate.
+                            result.skipped++;
+                        }
+                    }
+                    if (stop != null) {
+                        result.next = new Position(this, root, reader.getVersion(), id, ids);
+                        truncate(stop);
                     }
                     if (result.truncated) return;
                 }
             }
             rootNumber++;
         }
+    }
+
+    static Result run(SearchQuery query, Set<String> stale, int limit, BooleanSupplier cancel,
+                      IntConsumer progress, File scope, DeskSearch.Filter filter, List<String> names,
+                      Map<File, String> ocr, Position resume, Set<File> seen, int allowance) throws Exception {
+        FragmentSearch run = new FragmentSearch(query, stale, limit, cancel, progress, scope,
+            filter, ocr, seen, allowance);
+        run.report(0);
+        try {
+            if (resume == null) run.names(names);
+            else {
+                if (!resume.order.equals(new ArrayList<>(run.roots.keySet()))) throw Position.expired();
+                run.pending.putAll(resume.pending);
+            }
+            if (!run.result.truncated) {
+                if (run.plan.empty() && !query.fullScan) run.result.note = "纯符号不核验正文";
+                else run.bodies(resume);
+            }
+        } catch (Deadline stop) {
+            run.truncate("筛选候选已达 " + MAX_SECONDS + " 秒，请缩小检索范围");
+        }
+        if (run.result.reused > 0) run.result.note += (run.result.note.isEmpty() ? "" : "  ·  ")
+                + "复用 " + run.result.reused + " 份相同正文";
+        run.result.matches.addAll(run.found.values());
+        run.report(100);
+        return run.result;
     }
 
     static Result search(String term, Set<String> stale, int limit, BooleanSupplier cancelled,
@@ -451,19 +675,8 @@ final class FragmentSearch extends DeskLibrary {
             bad.truncated = true;
             return bad;
         }
-        FragmentSearch run = new FragmentSearch(term, stale, limit, cancelled, progress, scope);
-        run.report(0);
-        run.names();
-        if (!run.result.truncated) {
-            if (run.plan.empty()) run.result.note = "纯符号不核验正文";
-            else try {
-                run.bodies();
-            } catch (CancellationException ex) {
-                if (!run.result.truncated) throw ex;
-            }
-        }
-        run.result.matches.addAll(run.found.values());
-        run.report(100);
-        return run.result;
+        return run(new SearchQuery(term, Config.FRAGMENT, new DeskSearch.Options()), stale, limit,
+            cancelled, progress, scope, null, Collections.emptyList(), Collections.emptyMap(),
+            null, Collections.emptySet(), MAX_CHECKS);
     }
 }

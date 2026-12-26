@@ -27,6 +27,11 @@ public class DeskLibrary extends DeskStart {
     static volatile int indexedFiles;
     static volatile int indexWarnings;
     static volatile int loadWarnings;
+    static volatile IndexDelta appliedDelta;
+
+    static String reuseOcr(File file) throws IOException {
+        return IndexDuplicates.reuse(file);
+    }
 
     // An installed portable profile may deliberately share its indexes directory via a
     // junction. Count that one subtree, but don't descend into arbitrary reparse points.
@@ -73,6 +78,8 @@ public class DeskLibrary extends DeskStart {
     static void init() throws Exception {
         cfg = Config.load();
         active.clear();
+        appliedDelta = null;
+        IndexDuplicates.clear();
         searcher = null;
         stop = space = false;
         base = cfg.box();
@@ -93,7 +100,15 @@ public class DeskLibrary extends DeskStart {
         call(constant("net.sourceforge.docfetcher.enums.SettingsConf$Int", "LuceneAnalyzer"), "set", cfg.analyzer);
         call(cls(M + "IndexRegistry"), "resetAnalyzer");
         Class<?> c = cls(M + "Cancelable");
-        cancel = Proxy.newProxyInstance(c.getClassLoader(), new Class[]{c}, (p,m,a)->m.getName().equals("isCanceled") ? stop : m.getName().equals("hashCode") ? System.identityHashCode(p) : m.getName().equals("equals") ? p == a[0] : "WorkSearch");
+        cancel = Proxy.newProxyInstance(c.getClassLoader(), new Class[]{c}, (p,m,a) -> {
+            if ("isCanceled".equals(m.getName())) {
+                if (!stop) IndexThrottle.poll();
+                return stop;
+            }
+            if ("hashCode".equals(m.getName())) return System.identityHashCode(p);
+            if ("equals".equals(m.getName())) return p == a[0];
+            return "WorkSearch";
+        });
         // Portable trees serialize relative paths that may contain ".." or a legacy
         // profile alias. DocFetcher's delayed registry refresh compares File objects
         // literally. Resolve every live index under the same absolute registry path,
@@ -169,7 +184,7 @@ public class DeskLibrary extends DeskStart {
         }
     }
 
-    private static void validateRoot(File root) throws IOException {
+    static void validateRoot(File root) throws IOException {
         Path path = root.toPath();
         if (!path.isAbsolute() || path.getParent() == null || root.toString().startsWith("\\\\")
                 || !Files.isDirectory(path) || !Files.isReadable(path) || !path.equals(path.toRealPath()))
@@ -180,7 +195,7 @@ public class DeskLibrary extends DeskStart {
         }
     }
 
-    private static File metadata(Object item) throws Exception {
+    static File metadata(Object item) throws Exception {
         File folder = (File)call(call(item, "getIndexDirPath"), "getCanonicalFile");
         if (!Files.isSameFile(folder.getParentFile().toPath(), dir.toPath()))
             throw new IOException("原索引已不在设置的存储位置，请检查路径。");
@@ -196,12 +211,26 @@ public class DeskLibrary extends DeskStart {
         return tree;
     }
 
-    private static void updateRoot(File root) throws Exception {
+    static void saveTree(Object item, File tree) throws Exception {
+        // Upstream may swallow an I/O failure and return. A successful save
+        // replaces the metadata file with a newly created sibling.
+        Object before = tree.exists() ? Files.readAttributes(tree.toPath(), BasicFileAttributes.class).fileKey() : null;
+        call(reg, "save", item);
+        if (!tree.isFile() || tree.length() == 0 || new File(tree.getPath() + ".temp").exists() ||
+                (before != null && before.equals(Files.readAttributes(tree.toPath(), BasicFileAttributes.class).fileKey())))
+            throw new IOException("索引目录信息未能保存，请检查可用空间。");
+    }
+
+    private static void updateRoot(File root, boolean repair) throws Exception {
         validateRoot(root);
-        index = active.get(root);
+        Object previous = active.get(root);
+        index = repair ? null : previous;
         boolean fresh = index == null;
         if (fresh) index = cls(M + "index.file.FileIndex").getConstructor(File.class, File.class).newInstance(dir.getCanonicalFile(), root);
         File tree = metadata(index);
+        if (fresh && tree.getParentFile().exists())
+            throw new IOException("新索引目录已存在，为保护原索引已停止更新。");
+        if (!fresh) IndexDelta.recover(root, index, tree);
         Object x = call(index, "getConfig");
         call(x, "setWatchFolders", false);
         call(x, "setTempDir", temp.getCanonicalFile());
@@ -228,6 +257,12 @@ public class DeskLibrary extends DeskStart {
             check();
             throw new IOException("未创建新索引  " + root);
         }
+        // Never switch from an existing tree to an incomplete repair.
+        if (repair && previous != null) {
+            check();
+            IndexMaintenance.verify(index, () -> stop);
+            check();
+        }
         // DocFetcher can commit a partial directory on cancellation. Save its matching
         // tree as well, so the next refresh resumes without duplicating those documents.
         // Hold the registry's reentrant lock through both calls: until the tree is
@@ -236,13 +271,20 @@ public class DeskLibrary extends DeskStart {
         lock.lock();
         try {
             call(index, "setChecked", true);
-            if (fresh) {
-                call(reg, "addIndex", index);
-                active.put(root, index);
+            if (fresh) call(reg, "addIndex", index);
+            try {
+                saveTree(index, tree);
+            } catch (Exception e) {
+                if (fresh) call(reg, "removeIndexes", Collections.singletonList(index), false);
+                throw e;
             }
-            call(reg, "save", index);
-            if (!tree.isFile() || tree.length() == 0 || new File(tree.getPath() + ".temp").exists())
-                throw new IOException("索引目录信息未能保存，请检查可用空间。");
+            if (fresh) {
+                active.put(root, index);
+                if (previous != null) {
+                    call(previous, "setChecked", false);
+                    call(reg, "removeIndexes", Collections.singletonList(previous), false);
+                }
+            }
         } finally {
             lock.unlock();
         }
@@ -251,7 +293,14 @@ public class DeskLibrary extends DeskStart {
         rootsDone++;
     }
 
-    static void update() throws Exception {
+    static void update() throws Exception { update(null); }
+
+    static void update(IndexDelta delta) throws Exception { update(delta, false); }
+
+    static void repair() throws Exception { update(null, true); }
+
+    private static void update(IndexDelta delta, boolean repair) throws Exception {
+        appliedDelta = null;
         rootsDone = indexedFiles = indexWarnings = 0;
         space = false;
         guard();
@@ -260,12 +309,18 @@ public class DeskLibrary extends DeskStart {
             throw new IOException("请启用 DocFetcher 的 IgnoreJunctionsAndSymlinks 选项后再更新。");
         IOException firstFailure = null;
         int position = 0;
-        try (SpaceMonitor monitor = new SpaceMonitor()) {
+        try (SpaceMonitor monitor = new SpaceMonitor();
+             IndexThrottle throttle = new IndexThrottle(cfg.indexSpeed, () -> stop)) {
+            if (delta != null && delta.apply()) {
+                appliedDelta = delta;
+                return;
+            }
+            Set<File> damaged = repair ? IndexMaintenance.damaged(() -> stop) : Collections.emptySet();
             for (File root : cfg.dirs) {
                 check();
                 stage = "正在更新  " + (++position) + " / " + cfg.dirs.size() + "    " + root;
                 try {
-                    updateRoot(root);
+                    updateRoot(root, damaged.contains(root));
                 } catch (IOException e) {
                     check();
                     if (firstFailure == null) firstFailure = e;
@@ -284,7 +339,7 @@ public class DeskLibrary extends DeskStart {
                 " 个目录。\n" + firstFailure.getMessage(), firstFailure);
     }
 
-    private static int count(Object item) throws Exception {
+    static int count(Object item) throws Exception {
         try (Closeable source = (Closeable)call(item, "getLuceneDir");
              Closeable reader = (Closeable)call(cls("org.apache.lucene.index.DirectoryReader"), "open", source)) {
             return (int)call(reader, "numDocs");
@@ -315,7 +370,29 @@ public class DeskLibrary extends DeskStart {
     static List<?> query(String q) throws Exception {
         if (active.isEmpty()) return Collections.emptyList();
         if (searcher == null) searcher = call(reg, "getSearcher");
-        return (List<?>)call(searcher, "search", q);
+        // DocFetcher searches every registered Lucene reader, even if a tree
+        // is unchecked. A retained pre-repair tree can also be added back by
+        // its delayed watcher. Detach stale readers in memory, never on disk.
+        // Downgrade the registry lock to avoid a reload between check and query.
+        java.util.concurrent.locks.Lock write = (java.util.concurrent.locks.Lock)call(reg, "getWriteLock");
+        java.util.concurrent.locks.Lock read = (java.util.concurrent.locks.Lock)call(reg, "getReadLock");
+        write.lock();
+        try {
+            List<Object> stale = new ArrayList<>();
+            for (Object item : (List<?>)call(reg, "getIndexes")) {
+                if (active.containsValue(item)) continue;
+                Object selected = active.get((File)call(item, "getCanonicalRootFile"));
+                if (selected == null || !call(item, "getCreated").equals(call(selected, "getCreated")))
+                    stale.add(item);
+            }
+            if (!stale.isEmpty()) {
+                call(reg, "removeIndexes", stale, false);
+                call(searcher, "replaceLuceneSearcher");
+            }
+            read.lock();
+        } finally { write.unlock(); }
+        try { return (List<?>)call(searcher, "search", q); }
+        finally { read.unlock(); }
     }
 
     static boolean valid(String path) {
@@ -336,7 +413,8 @@ public class DeskLibrary extends DeskStart {
     private static final int OCR_KEY_CHARACTERS = 1000000;
     static volatile Map<String, String> cache = Collections.emptyMap();
     static final List<File> queue = new ArrayList<>();
-    private static final LinkedHashMap<String, Long> ocrFailures = new LinkedHashMap<>();
+    private static volatile Map<String, OcrText> ocrRecords = Collections.emptyMap();
+    private static boolean cacheReadable;
 
     static String id(File f) {
         return cfg.language + "\t" + cfg.pages + "\t" + f.lastModified() + "\t" + f.length() + "\t" + f.getPath();
@@ -344,28 +422,83 @@ public class DeskLibrary extends DeskStart {
 
     static boolean needsOcr(File f) {
         if (!cfg.ocr) return false;
-        String key = id(f);
-        if (cache.containsKey(key)) return false;
-        Long retry = ocrFailures.get(key);
-        return retry == null || System.currentTimeMillis() >= retry;
+        OcrText record = ocrRecords.get(id(f));
+        if (record != null && (!OcrPages.pdf(f) || record.covers(cfg.pages))) return false;
+        try {
+            return !OcrFailure.deferred(f, OcrPages.parse(f, "", cfg.pages));
+        } catch (IOException badSettings) { return false; }
+    }
+
+    // Only the verified-duplicate path may reuse a donor's text. A cached
+    // selection of PDF pages 3 and 5 must never become pages 1 and 2.
+    static String reusableOcr(File donor) throws IOException {
+        if (!cfg.ocr || !canRead(donor)) return null;
+        OcrText record = ocrRecords.get(id(donor));
+        if (record == null) return null;
+        return OcrPages.pdf(donor) ? record.prefix(cfg.pages) : record.text;
+    }
+
+    static int[] findOcr(String text, String term) {
+        if (text == null || term == null || term.isEmpty()) return null;
+        for (int start = 0; start < text.length();) {
+            int[] range = FragmentSearch.find(text, term, start);
+            if (range == null) return null;
+            int boundary = text.indexOf('\f', range[0]);
+            if (boundary < 0 || range[1] <= boundary) return range;
+            start = boundary + 1;
+        }
+        return null;
+    }
+
+    static int ocrPage(File file, int index) {
+        if (!cfg.ocr || !valid(file.getPath())) return 0;
+        OcrText record = ocrRecords.get(id(file));
+        return record == null ? 0 : record.page(index);
+    }
+
+    static OcrView ocrView(File file, String term) {
+        try {
+            if (cfg.ocr && canRead(file)) {
+                String key = id(file);
+                OcrText record = ocrRecords.get(key);
+                if (record != null) return record.view(term);
+                String fallback = cache.get(key);
+                if (fallback != null) return new OcrView(fallback, 0);
+            }
+        } catch (IOException ignored) {}
+        return new OcrView("", 0);
     }
 
     private static File cacheFile() {
         return new File(base, "ocr.gz");
     }
 
+    private static void publishCache(Map<String, OcrText> entries) {
+        Map<String, String> text = new LinkedHashMap<>();
+        for (Map.Entry<String, OcrText> item : entries.entrySet()) {
+            String[] fields = item.getKey().split("\t", 5);
+            if (cfg.language.equals(fields[0]) && valid(fields[4]))
+                text.put(item.getKey(), item.getValue().text);
+        }
+        ocrRecords = Collections.unmodifiableMap(entries);
+        cache = Collections.unmodifiableMap(text);
+        cacheReadable = true;
+    }
+
     static void readCache() {
+        OcrFailure.read();
         cache = Collections.emptyMap();
+        ocrRecords = Collections.emptyMap();
         File file = cacheFile();
+        cacheReadable = Files.notExists(file.toPath(), LinkOption.NOFOLLOW_LINKS);
         if (!cfg.ocr || !Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) || file.length() > 12 * MB) return;
-        Map<String, String> entries = new LinkedHashMap<>();
+        Map<String, OcrText> entries = new LinkedHashMap<>();
         try (InputStream source = Files.newInputStream(file.toPath());
              PushbackInputStream input = new PushbackInputStream(new GZIPInputStream(source));
              DataInputStream data = new DataInputStream(input)) {
             int size = 0, keys = 0, n = 0;
             int first;
-            // Peek first so EOF in a UTF pair or gzip trailer rejects a corrupt cache,
-            // rather than quietly accepting a prefix and later rewriting it.
+            // EOF inside a UTF pair or the gzip trailer must never be treated as a good prefix.
             while ((first = input.read()) != -1) {
                 if (++n > OCR_ENTRIES) return;
                 input.unread(first);
@@ -375,46 +508,54 @@ public class DeskLibrary extends DeskStart {
                 keys += k.length();
                 if (size > OCR_CHARACTERS || keys > OCR_KEY_CHARACTERS || v.length() > OcrWorker.MAX_TEXT) return;
                 String[] parts = k.split("\t", 5);
-                if (parts.length == 5 && valid(parts[4])) entries.put(k, v);
+                if (parts.length != 5 || !parts[0].matches("[a-zA-Z0-9-]{2,40}") || !new File(parts[4]).isAbsolute()) return;
+                OcrText record = OcrText.decode(parts, k, v);
+                // Old profiles used separate keys for "first 1", "first 3" etc.
+                // Treat those as coverage of the same revision, independent of today's prefix.
+                String key = OcrText.keyWith(k, String.valueOf(cfg.pages));
+                OcrText old = entries.get(key);
+                entries.put(key, old == null ? record : old.merge(record, false));
             }
-            cache = Collections.unmodifiableMap(entries);
+            publishCache(entries);
         } catch (IOException | InvalidPathException ignored) {
-            // Cached OCR text is optional. Leave the existing file untouched.
+            // Keep an unreadable cache intact, even if another OCR job is requested.
         }
     }
 
-    private static void storeOcr(String key, String result) throws Exception {
-        Map<String, String> entries = new LinkedHashMap<>(cache);
+    private static void storeOcr(String key, OcrText result) throws Exception {
+        Map<String, OcrText> entries = new LinkedHashMap<>(ocrRecords);
+        OcrText previous = entries.get(key);
+        if (previous != null) result = previous.merge(result, true);
         String path = key.split("\t", 5)[4];
-        // Keep only the newest recognition for a particular file and OCR configuration.
-        String prefix = cfg.language + "\t" + cfg.pages + "\t";
+        String prefix = cfg.language + "\t";
         entries.keySet().removeIf(k -> k.startsWith(prefix) && k.split("\t", 5)[4].equalsIgnoreCase(path));
         entries.put(key, result);
         int size = 0, keys = 0;
-        for (Map.Entry<String, String> e : entries.entrySet()) {
-            size += e.getValue().length();
-            keys += e.getKey().length();
+        for (OcrText item : entries.values()) {
+            size += item.text.length();
+            keys += item.key.length();
         }
         while (size > OCR_CHARACTERS || keys > OCR_KEY_CHARACTERS || entries.size() > OCR_ENTRIES) {
             String oldest = entries.keySet().iterator().next();
-            keys -= oldest.length();
-            size -= entries.remove(oldest).length();
+            OcrText dropped = entries.remove(oldest);
+            keys -= dropped.key.length();
+            size -= dropped.text.length();
         }
         guard();
         check();
         Path tmp = Files.createTempFile(base.toPath(), "ocr-", ".tmp");
         try {
             try (DataOutputStream out = new DataOutputStream(new GZIPOutputStream(Files.newOutputStream(tmp)))) {
-                for (Map.Entry<String, String> e : entries.entrySet()) {
+                for (OcrText item : entries.values()) {
                     check();
-                    out.writeUTF(e.getKey());
-                    out.writeUTF(e.getValue());
+                    out.writeUTF(item.key);
+                    out.writeUTF(item.text);
                 }
             }
             guard();
             check();
             Files.move(tmp, cacheFile().toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            cache = Collections.unmodifiableMap(entries);
+            publishCache(entries);
         } finally {
             Files.deleteIfExists(tmp);
         }
@@ -424,33 +565,50 @@ public class DeskLibrary extends DeskStart {
         Path path = cacheFile().toPath();
         if (Files.exists(path, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
             throw new IOException("OCR 缓存路径异常，请检查存储位置。");
+        OcrFailure.validatePath();
         Files.deleteIfExists(path);
-        cache = Collections.emptyMap();
-        ocrFailures.clear();
+        publishCache(Collections.emptyMap());
+        clearOcrFailures();
     }
 
-    static String recognize(File f) throws Exception {
+    static List<OcrFailure> ocrFailures() { return OcrFailure.list(); }
+
+    static void clearOcrFailures() throws IOException { OcrFailure.clear(); }
+
+    static String retryOcr(OcrFailure item) throws Exception {
+        if (item == null || !item.retryable()) throw new IOException("文件、语言或识别记录已变更，请重新选择。");
+        return runOcr(item.file, item.request, false);
+    }
+
+    static String recognizeQueued(File f) throws Exception {
+        return runOcr(f, OcrPages.parse(f, "", cfg.pages), true);
+    }
+
+    static String recognize(File f) throws Exception { return recognize(f, ""); }
+
+    static String recognize(File f, String pages) throws Exception {
+        return runOcr(f, OcrPages.parse(f, pages, cfg.pages), false);
+    }
+
+    private static String runOcr(File f, OcrPages request, boolean queued) throws Exception {
         if (!cfg.ocr || !canRead(f) || !imageFile(f.getName())) throw new IOException("未启用 OCR 或文件不可用");
-        if (f.length() > 50 * MB) throw new IOException("超过 OCR 的 50 MB 保护值");
+        if (!cacheReadable) throw new IOException("OCR 缓存无法读取，已保留原文件。请先备份并检查缓存。");
         guard();
         check();
         String key = id(f);
         String answer;
         try (SpaceMonitor monitor = new SpaceMonitor()) {
-            answer = OcrWorker.recognize(f, cfg.pages, cfg.language);
+            if (f.length() > 50 * MB) throw new IOException("超过 OCR 的 50 MB 保护值");
+            answer = queued ? reuseOcr(f) : null;
+            if (answer == null) answer = OcrWorker.recognize(f, request, cfg.language);
             check();
             if (!key.equals(id(f)) || !canRead(f)) throw new IOException("文件正在变更");
+            storeOcr(key, OcrText.create(key, answer, request));
         } catch (Exception e) {
-            // One corrupt image at the head of a batch must not block all later scans.
-            // Back off only for this exact version. A manual retry is always allowed.
-            if (!stop) {
-                ocrFailures.put(key, System.currentTimeMillis() + 6 * 3600000L);
-                if (ocrFailures.size() > OCR_ENTRIES) ocrFailures.remove(ocrFailures.keySet().iterator().next());
-            }
+            if (!stop && key.equals(id(f))) OcrFailure.update(f, request, e);
             throw e;
         }
-        storeOcr(key, answer);
-        ocrFailures.remove(key);
-        return answer;
+        OcrFailure.update(f, request, null);
+        return answer.trim().isEmpty() ? "" : answer;
     }
 }

@@ -123,7 +123,17 @@ public final class FragmentSmoke {
             check(all.hits.size() == 4, "Unfiltered supplemental sources");
             DeskSearch phrase = new DeskSearch(() -> false);
             phrase.run("共用查找词", DeskStart.Config.PHRASE, stale, names, null, root);
-            check(phrase.hits.size() == 2, "Phrase mode should keep local result filtering");
+            check(phrase.hits.size() == 1 && new File(phrase.hits.get(0).path).getParentFile().equals(root),
+                    "Scope before the phrase result cap");
+            DeskSearch allPhrases = new DeskSearch(() -> false);
+            allPhrases.run("共用查找词", DeskStart.Config.PHRASE, stale, names, null);
+            check(allPhrases.hits.size() == 2, "Unfiltered phrase includes both roots");
+            DeskSearch extraPhrase = new DeskSearch(() -> false);
+            extraPhrase.run("补查标识", DeskStart.Config.PHRASE, stale, names, null, root);
+            check(extraPhrase.hits.size() == 2
+                    && extraPhrase.hits.stream().anyMatch(h -> h.path.equals(nameB.getPath()))
+                    && extraPhrase.hits.stream().anyMatch(h -> h.path.equals(imageB.getPath()) && h.ocrMatch),
+                    "Phrase scope includes only in-scope supplemental records");
         } finally {
             DeskLibrary.cache = Collections.emptyMap();
             DeskLibrary.cfg.ocr = false;

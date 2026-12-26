@@ -5,10 +5,16 @@ public final class PortableProbe {
         for (String type : new String[] {
                 "DeskUI", "DeskSettings", "DeskSearch", "FragmentSearch", "FragmentSlides", "FolderMonitor",
                 "LibraryStatus", "IndexBreakdown", "PdfOpen", "PreviewText", "OcrPage", "OcrWorker",
+                "IdleMemory", "IndexDelta", "IndexDuplicates", "IndexMaintenance", "IndexThrottle",
+                "LibraryTools", "MatchLocations", "OcrFailure", "OcrPages", "OcrText", "OcrView",
+                "QueryFilters", "QueryPanel", "QueryShelf", "SearchMatch", "SearchQuery", "SearchRegex",
+                "WindowsHotkey", "WakeSupport", "org.apache.lucene.index.IndexWriter",
                 "org.apache.lucene.index.DirectoryReader", "com.sun.jna.Function", "net.sourceforge.docfetcher.model.IndexRegistry",
                 "org.apache.pdfbox.pdmodel.PDDocument", "org.ansj.lucene6.AnsjAnalyzer" }) {
             Class.forName(type, false, PortableProbe.class.getClassLoader());
         }
+        if (!new java.io.File(DeskStart.classes(), "DeskOCR.ps1").isFile())
+            throw new IllegalStateException("Missing Windows OCR script");
         if (!PortableUpdates.available() || PortableUpdates.version().isEmpty())
             throw new IllegalStateException("Missing portable distribution metadata");
     }

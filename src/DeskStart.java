@@ -34,7 +34,10 @@ public class DeskStart extends EngineBridge {
         String wakeKey = "F";
         boolean ocr = false;
         boolean phrase = true;
-        static final int PHRASE = 0, FRAGMENT = 1, ADVANCED = 2;
+        static final int PHRASE = 0, FRAGMENT = 1, ADVANCED = 2, AUTO = 3, REGEX = 4, TERMS = 5;
+        int indexSpeed = 1;
+        boolean rememberQueries = false;
+        boolean trimIdle = true;
         int searchMode = PHRASE;
         boolean watch = false;
         String pdfEditor = "";
@@ -93,7 +96,10 @@ public class DeskStart extends EngineBridge {
             dark = Boolean.parseBoolean(get("dark", "true"));
             ocr = Boolean.parseBoolean(get("ocr", "false"));
             phrase = Boolean.parseBoolean(get("phrase", "true"));
-            searchMode = val("searchMode", phrase ? PHRASE : ADVANCED, PHRASE, ADVANCED);
+            searchMode = val("searchMode", p.isEmpty() ? AUTO : phrase ? PHRASE : ADVANCED, PHRASE, TERMS);
+            indexSpeed = val("indexSpeed", 1, 0, 2);
+            rememberQueries = Boolean.parseBoolean(get("rememberQueries", "false"));
+            trimIdle = Boolean.parseBoolean(get("trimIdle", "true"));
             watch = Boolean.parseBoolean(get("watch", "false"));
             pdfEditor = get("pdfEditor", "");
             pdfJump = Boolean.parseBoolean(get("pdfJump", "true"));
@@ -170,6 +176,9 @@ public class DeskStart extends EngineBridge {
 
         void save() throws Exception {
             phrase = searchMode != ADVANCED;
+            p.setProperty("indexSpeed", Integer.toString(indexSpeed));
+            p.setProperty("rememberQueries", Boolean.toString(rememberQueries));
+            p.setProperty("trimIdle", Boolean.toString(trimIdle));
             String[] keys = {"searchMode", "watch", "pdfEditor", "pdfJump", "wakeEnabled", "closeToTray", "wakeMods", "wakeKey", "programUpdates", "memory", "limit", "reserve", "interval", "analyzer", "scale", "layout", "pages", "batch", "preview", "dark", "ocr", "phrase", "include", "exclude", "language", "family", "store", "roots"};
             Object[] vals = {searchMode, watch, pdfEditor, pdfJump, wakeEnabled, closeToTray, wakeMods, wakeKey, programUpdates, memory, limit, reserve, interval, analyzer, scale, layout, pages, batch, preview, dark, ocr, phrase, include, exclude, language, family, store.equals(home) ? "" : store, roots()};
             for (int i = 0; i < keys.length; i++) p.setProperty(keys[i], "" + vals[i]);

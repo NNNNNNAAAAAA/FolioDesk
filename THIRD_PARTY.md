@@ -5,7 +5,7 @@ FolioDesk is an independently developed front end for the open-source DocFetcher
 | Component used at runtime | Role and origin | License information |
 | --- | --- | --- |
 | DocFetcher 1.1.27, Windows x64 portable | Search and indexing engine. [Official downloads](https://docfetcher.sourceforge.io/download/) · [Upstream source](https://sourceforge.net/p/docfetcher/code/ci/master/tree/) | [DocFetcher EPL licensing guidance](https://sourceforge.net/p/docfetcher/wiki/License/) |
-| Apache Lucene 6.6.3 | Read-only candidate lookup and index statistics using Lucene Core supplied with DocFetcher | [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) |
+| Apache Lucene 6.6.3 | Candidate lookup, index statistics, file-level updates and integrity checks using Lucene Core supplied with DocFetcher | [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) |
 | Apache PDFBox 2.0.35 | Rendering PDF pages for OCR, locating text and producing synthetic test fixtures | [Project and license](https://pdfbox.apache.org/) · Apache License 2.0 |
 | Apache POI 3.17 | Test fixtures for Office documents, supplied by the DocFetcher distribution | [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). See `poi/LICENSE` and the JARs' `META-INF/NOTICE`. |
 | PDF-XChange Editor | Optional local viewer launched through [documented command-line arguments](https://help.pdf-xchange.com/pdfxe10/command-line-options_ed.html) | Separately installed proprietary software. No viewer code, installer or SDK is included. |

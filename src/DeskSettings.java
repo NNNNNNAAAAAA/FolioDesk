@@ -42,6 +42,9 @@ public class DeskSettings extends DeskUI {
     JComboBox<String> searchChoice;
     Toggle watch;
     Toggle pdfJump;
+    Toggle rememberQueries;
+    Toggle trimIdle;
+    JComboBox<String> indexSpeed;
     JLabel editorPath;
     JLabel usedText;
     JLabel[] usage;
@@ -315,6 +318,7 @@ public class DeskSettings extends DeskUI {
         policy.add(new Btn("查看文件类型统计", 1, this::typeSummary), "West");
         Btn common = new Btn("添加常用规则", 1, () -> appendRules(Config.COMMON_EXCLUDES));
         common.setToolTipText("排除常见依赖目录、缓存和临时文件    " + Config.COMMON_EXCLUDES);
+        policy.add(new Btn("查看排除建议", 0, () -> LibraryTools.inspect(this)));
         policy.add(common, "East");
         put(p, policy, 38);
         note(p, "移出只停止检索，保留原文件和已有索引。新增目录保存后需更新索引。");
@@ -485,7 +489,7 @@ public class DeskSettings extends DeskUI {
         opt(p, "目录变化后更新", "变化稳定 1 分钟后更新，两次至少间隔 10 分钟。", watch = new Toggle(draft.watch));
         note(p, "开启监控后，启动时也会检查上次退出期间的变动。定时更新可作为补充。");
         opt(p, "大表格预览上限", "超出后仍可使用默认程序打开。", preview = pick(idx(draft.preview, 1, 3, 5, 10), "1 MiB", "3 MiB", "5 MiB", "10 MiB"));
-        note(p, "后台更新会扫描目录变化。海量文件建议每 3 小时以上，或保持手动。");
+        note(p, "监控优先核对变动文件。目录改名、离线或事件丢失时重新检查所选目录。");
         note(p, "更新时可在主窗口请求停止。正在解析的文件可能需要一些时间才能结束。");
         return p;
     }
@@ -537,6 +541,9 @@ public class DeskSettings extends DeskUI {
         opt(p, "Java 堆上限", "不含系统、渲染和独立 OCR 进程的内存。", memory = pick(idx(draft.memory, 768, 1024, 1400, 1792, 2048, 3072), "768 MB", "1,024 MB", "1,400 MB", "1,792 MB", "2,048 MB", "3,072 MB"));
         opt(p, "索引空间保护", "包含所选位置下的分词库、缓存和临时文件。", limit = pick(idx(draft.limit, 256, 512, 1024, 2048, 4096, 8192), "256 MiB", "512 MiB", "1 GiB", "2 GiB", "4 GiB", "8 GiB"));
         opt(p, "磁盘保留空间", "低于此值时请求停止写入，可能短时超出。", reserve = pick(idx(draft.reserve, 2, 5, 10, 12, 20, 30), "2 GiB", "5 GiB", "10 GiB", "12 GiB", "20 GiB", "30 GiB"));
+        opt(p, "索引任务速度", "按处理进度让出 CPU 并限制部分读取，不是硬性上限。", indexSpeed = pick(draft.indexSpeed, "节能", "均衡", "全速"));
+        opt(p, "后台释放内存", "隐藏或最小化 5 分钟后释放较大的结果，唤醒时按需恢复。", trimIdle = new Toggle(draft.trimIdle));
+        note(p, "从主窗口打开“索引体检”，可查看健康状态、清理可确认的残留或检查重复内容。");
         pending = label("", 13, true, blue);
         put(p, pending, 28);
         activity = new JTextArea();
@@ -555,7 +562,7 @@ public class DeskSettings extends DeskUI {
         worker.execute(() -> {
             LibraryStatus.Usage u = new LibraryStatus.Usage();
             boolean stopped = LibraryStatus.interrupted();
-            boolean canClear = new File(base, "ocr.gz").isFile();
+            boolean canClear = new File(base, "ocr.gz").isFile() || new File(base, "ocr-failures.dat").isFile();
             SwingUtilities.invokeLater(() -> {
                 if (!box.isDisplayable()) return;
                 long[] values = {u.indexes, u.ocr, u.temp, u.other, u.total, u.free};
@@ -594,7 +601,9 @@ public class DeskSettings extends DeskUI {
         JPanel p = stack();
         opt(p, "中文分词器", "标准按字切分，Ansj 使用中文词典分词。", analyzer = pick(draft.analyzer == 2 ? 1 : 0, "标准 · 当前推荐", "Ansj 中文分词"));
         opt(p, "默认搜索模式", "也可在主窗口搜索框旁临时切换。", searchChoice = pick(draft.searchMode, MODES));
-        note(p, "精确片段适合词中编号、标点和跨行中文，会读取候选文件核对原文。");
+        opt(p, "记住最近搜索", "本机保存最近 30 条搜索词与模式，关闭后可在历史中清空。", rememberQueries = new Toggle(draft.rememberQueries));
+        note(p, "自动选择优先快速检索。精确片段适合编号中段、标点和跨行中文。");
+        note(p, "按 Ctrl + D 收藏搜索词，Ctrl + H 管理列表。收藏与历史只保存在本机。");
         note(p, "不同分词器使用独立索引。首次切换后需更新索引，并会额外占用磁盘。");
         note(p, "连续词组与精确片段包含 OCR 和文件名补查。高级语法支持 AND、OR 和通配符。");
         Card reader = new Card(14, paper, edge, 14);
@@ -621,19 +630,22 @@ public class DeskSettings extends DeskUI {
         opt(p, "识别语言", "使用已安装的 Windows 语言包。", language = pick(Arrays.asList("zh-Hans-CN", "en-US", "de-DE").indexOf(draft.language), "简体中文", "English", "Deutsch"));
         opt(p, "每个 PDF 识别页数", "从第一页开始，每次只渲染一页。", pageCount = pick(idx(draft.pages, 1, 3, 5, 10), "前 1 页", "前 3 页", "前 5 页", "前 10 页"));
         opt(p, "每次更新自动识别", "仅处理未缓存的图片及 PDF，单文件不超过 50 MB。", batch = pick(idx(draft.batch, 0, 2, 5, 10, 20), "仅手动", "最多 2 个", "最多 5 个", "最多 10 个", "最多 20 个"));
+        note(p, "在预览区点击“OCR 页码”可指定 PDF 页码或范围，每次最多 10 页。");
+        opt(p, "识别失败记录", "查看本地失败原因，重试选中的文件或移除记录。", new Btn("查看与重试", 1, () -> LibraryTools.failures(this)));
         clearOcr = new Btn("清除 OCR 缓存", 0, this::removeCache);
         clearOcr.setEnabled(false);
-        opt(p, "本地识别结果", "仅清除当前分词库的缓存，原件和索引保留。", clearOcr);
+        opt(p, "本地识别结果", "清除本库识别结果和失败记录，保留原件和索引。", clearOcr);
         note(p, "本地压缩缓存最多 1,000 项或 200 万字，每项最多 18,000 字。关闭后不参与检索。");
         return p;
     }
 
     void removeCache() {
-        if (JOptionPane.showConfirmDialog(box, "清除当前库的 OCR 缓存？以后需重新识别图片和扫描件。\n此操作立即生效，取消设置也无法恢复。",
+        if (JOptionPane.showConfirmDialog(box, "清除当前库的 OCR 缓存和失败记录？以后需重新识别图片和扫描件。\n此操作立即生效，取消设置也无法恢复。",
             "清除本机 OCR 缓存", JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE) != JOptionPane.OK_OPTION) return;
         clearOcr.setEnabled(false);
         ++request;
         ++view;
+        continuation = null;
         querying = false;
         hits.clear();
         last = "";
@@ -678,6 +690,9 @@ public class DeskSettings extends DeskUI {
         draft.preview = num(preview, 1, 3, 5, 10);
         draft.analyzer = num(analyzer, 0, 2);
         draft.searchMode = searchChoice.getSelectedIndex();
+        draft.indexSpeed = indexSpeed.getSelectedIndex();
+        draft.trimIdle = trimIdle.isSelected();
+        draft.rememberQueries = rememberQueries.isSelected();
         draft.phrase = draft.searchMode != Config.ADVANCED;
         draft.watch = watch.isSelected();
         draft.pdfJump = pdfJump.isSelected();
@@ -710,6 +725,8 @@ public class DeskSettings extends DeskUI {
             cfg = draft;
             dark = cfg.dark;
             searchMode = cfg.searchMode;
+            continuation = null;
+            advancedFilters = QueryFilters.EMPTY;
             worker.execute(DeskLibrary::readCache);
             schedule();
             hits.clear();
@@ -717,7 +734,10 @@ public class DeskSettings extends DeskUI {
             filter = folderScope = age = 0;
             notice = "";
             make();
-            if (!input.getText().trim().isEmpty()) submit();
+            if (!input.getText().trim().isEmpty()) {
+                restoring = true;
+                try { submit(); } finally { restoring = false; }
+            }
         } catch (Exception e) {
             JOptionPane.showMessageDialog(box, e.getMessage(), "未能保存设置", JOptionPane.WARNING_MESSAGE);
         }

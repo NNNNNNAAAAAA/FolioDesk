@@ -15,6 +15,7 @@ public final class OcrPage {
     static final int LOCKED = 11;
     static final int INVALID = 12;
     static final int NO_MEMORY = 13;
+    static final int PAGE_MISSING = 14;
     static final String READY = "page.png";
 
     private static int render() throws IOException {
@@ -22,15 +23,26 @@ public final class OcrPage {
         ImageIO.setUseCache(false);
         DataInputStream in = new DataInputStream(System.in);
         File source = new File(in.readUTF());
-        int limit = in.readInt();
-        if (limit < 1 || limit > 10 || !source.isFile() || source.length() > 50L * 1024 * 1024) return INVALID;
+        int request = in.readInt();
+        boolean selected = request < 0;
+        int limit = Math.abs(request);
+        if (limit < 1 || limit > OcrPages.LIMIT || !source.isFile() || source.length() > 50L * 1024 * 1024) return INVALID;
+        int[] pages = new int[limit];
+        for (int i = 0; i < limit; i++) {
+            pages[i] = selected ? in.readInt() : i + 1;
+            if (pages[i] < 1 || pages[i] > OcrPages.LAST || i > 0 && pages[i] <= pages[i - 1]) return INVALID;
+        }
         MemoryUsageSetting memory = MemoryUsageSetting.setupMixed(24L << 20, 96L << 20).setTempDir(work.toFile());
         try (PDDocument pdf = PDDocument.load(source, memory)) {
             if (!pdf.getCurrentAccessPermission().canExtractContent()) return LOCKED;
-            if (pdf.getNumberOfPages() == 0) return INVALID;
+            int total = pdf.getNumberOfPages();
+            if (total == 0) return INVALID;
+            if (selected && pages[limit - 1] > total) return PAGE_MISSING;
             PDFRenderer renderer = new PDFRenderer(pdf);
             renderer.setSubsamplingAllowed(true);
-            for (int i = 0; i < Math.min(limit, pdf.getNumberOfPages()); i++) {
+            for (int page : pages) {
+                if (page > total) break;
+                int i = page - 1;
                 PDRectangle box = pdf.getPage(i).getCropBox();
                 float edge = Math.max(box.getWidth(), box.getHeight());
                 if (!(box.getWidth() > 0) || !(box.getHeight() > 0) || !Float.isFinite(edge)) return INVALID;

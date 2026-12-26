@@ -22,7 +22,8 @@ $javac = if ($JdkHome) { Join-Path $JdkHome 'bin\javac.exe' } else { (Get-Comman
 $src = Join-Path $PSScriptRoot 'src'
 [void][IO.Directory]::CreateDirectory($out)
 $tests = @('Smoke')
-if ($TestAll) { $tests += @('FragmentSmoke', 'IndexSmoke', 'WorkflowSmoke') }
+if ($TestAll) { $tests += @('FragmentSmoke', 'IndexSmoke', 'WorkflowSmoke', 'OcrSmoke', 'SearchSmoke', 'IndexSmoke13', 'WorkspaceSmoke') }
+elseif ($TestOcr) { $tests += 'OcrSmoke' }
 $files = @(Get-ChildItem -LiteralPath $src -Filter '*.java' -File | ForEach-Object { $_.FullName })
 if ($Test -or $TestOcr -or $TestAll) {
     foreach ($case in $tests) { $files += Join-Path $PSScriptRoot "test\$case.java" }

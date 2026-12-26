@@ -16,6 +16,10 @@
 !/test/IndexSmoke.java
 !/test/FragmentSmoke.java
 !/test/WorkflowSmoke.java
+!/test/OcrSmoke.java
+!/test/SearchSmoke.java
+!/test/IndexSmoke13.java
+!/test/WorkspaceSmoke.java
 !/test/Acceptance.java
 !/test/AcceptanceCorpus.java
 !/test/acceptance.ps1

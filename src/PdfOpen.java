@@ -33,6 +33,10 @@ final class PdfOpen {
         return args;
     }
 
+    static int fromOcr(File file, String term) {
+        return DeskLibrary.ocrView(file, term).page;
+    }
+
     static int fromOcr(String text, String term, int pages) {
         if (text == null || text.isEmpty() || term.isEmpty() || (pages > 1 && text.indexOf('\f') < 0)) return 0;
         String[] parts = text.split("\f", -1);

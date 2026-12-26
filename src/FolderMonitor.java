@@ -2,6 +2,8 @@
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.*;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import static java.nio.file.StandardWatchEventKinds.*;
 
@@ -15,7 +17,9 @@ final class FolderMonitor implements AutoCloseable {
     volatile boolean offline;
     volatile boolean ready;
     private long changes, acknowledged, started, changedAt, completedAt;
-    private boolean completed;
+    private boolean completed, reconcile;
+    // Windows File equality folds case. DocFetcher UIDs preserve spelling.
+    private final Map<File, String> pending = new LinkedHashMap<>();
 
     FolderMonitor(DeskStart.Config config) {
         this.config = config;
@@ -41,21 +45,18 @@ final class FolderMonitor implements AutoCloseable {
             ready = true;
             while (!closed) {
                 WatchKey key = watch.take();
-                boolean dirty = false;
                 for (WatchEvent<?> event : key.pollEvents()) {
                     if (event.kind() == OVERFLOW || !(event.context() instanceof Path)) {
-                        dirty = true;
+                        changed(System.nanoTime());
                         break;
                     }
                     Path path = ((Path) key.watchable()).resolve((Path) event.context());
-                    // Include renames/deletes of whole directories, even with an extension whitelist.
-                    if (!config.blocked(path.toString()) &&
-                        (event.kind() != ENTRY_MODIFY || config.accepts(path.toString()))) {
-                        dirty = true;
-                        break;
-                    }
+                    if (config.blocked(path.toString())) continue;
+                    if (event.kind() == ENTRY_MODIFY && (!config.accepts(path.toString()) ||
+                            Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS))) continue;
+                    // Deletion can mean an entire folder even with a file whitelist.
+                    changed(path.toFile(), System.nanoTime());
                 }
-                if (dirty) changed(System.nanoTime());
                 if (!key.reset()) throw new IOException();
             }
         } catch (Exception | LinkageError unavailable) {
@@ -63,7 +64,21 @@ final class FolderMonitor implements AutoCloseable {
         } finally { ready = false; }
     }
 
+    synchronized void changed(File file, long now) {
+        if (!reconcile) {
+            String previous = pending.put(file, file.getPath());
+            if (pending.size() > IndexDelta.MAX_FILES || (previous != null && !previous.equals(file.getPath()))) {
+                changed(now);
+                return;
+            }
+        }
+        changes++;
+        changedAt = now;
+    }
+
     synchronized void changed(long now) {
+        reconcile = true;
+        pending.clear();
         changes++;
         changedAt = now;
     }
@@ -73,10 +88,18 @@ final class FolderMonitor implements AutoCloseable {
             (!completed || now - completedAt >= GAP);
     }
 
-    synchronized void beginUpdate() { started = changes; }
+    synchronized IndexDelta beginUpdate() {
+        started = changes;
+        IndexDelta batch = closed || offline || !ready || reconcile || pending.isEmpty()
+            ? null : new IndexDelta(pending.keySet());
+        reconcile = false;
+        pending.clear(); // Changes after this snapshot belong to the next cycle.
+        return batch;
+    }
 
     synchronized void endUpdate(boolean success, long now) {
         if (success) acknowledged = started;
+        else changed(now);
         completedAt = now;
         completed = true;
     }

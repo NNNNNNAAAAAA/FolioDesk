@@ -44,9 +44,17 @@ public class DeskUI extends DeskLibrary {
     static int filter = 0;
     static int total = 0;
     static volatile long indexSize;
-    static final String[] MODES = {"连续词组", "精确片段", "高级语法"};
+    static final String[] MODES = {"连续词组", "精确片段", "高级语法", "自动选择", "正则表达式", "多词组合"};
     static int searchMode = Config.PHRASE;
     static int displayedMode = Config.PHRASE;
+    static QueryFilters advancedFilters = QueryFilters.EMPTY;
+    static QueryFilters displayedFilters = QueryFilters.EMPTY;
+    static int displayedAge;
+    static long displayedCutoff;
+    static Btn filterButton, nextBatch;
+    static DeskSearch.Cursor continuation;
+    static long queryCutoff;
+    static boolean restoring;
     static int sort = 0;
     static int age = 0;
     static int folderScope = 0;
@@ -215,6 +223,37 @@ public class DeskUI extends DeskLibrary {
         if (extra.isFile()) for (String row : Files.readAllLines(extra.toPath(), StandardCharsets.UTF_8)) if (row.contains("\t") && valid(row.split("\t")[0])) names.add(row);
     }
 
+    /** WatchService supplied a verified set of file changes. Keep unaffected fallback entries. */
+    static void coverage(IndexDelta delta) throws Exception {
+        if (delta == null) { coverage(); return; }
+        check();
+        queue.clear();
+        List<String> missing = new ArrayList<>(names.size());
+        for (String row : names) {
+            int tab = row.indexOf('\t');
+            if (tab > 0 && !delta.files.contains(new File(row.substring(0, tab)))) missing.add(row);
+        }
+        Set<String> remaining = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        remaining.addAll(stale);
+        for (File file : delta.files) {
+            check();
+            String path = file.getPath();
+            remaining.remove(path);
+            if (!valid(path) || Files.notExists(file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue;
+            if (!canRead(file)) throw new IOException("变更文件暂时不可用，请稍后更新索引。");
+            java.nio.file.attribute.BasicFileAttributes a = Files.readAttributes(file.toPath(),
+                    java.nio.file.attribute.BasicFileAttributes.class, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            if (!a.isRegularFile() || a.isOther() || a.isSymbolicLink()) continue;
+            if (!delta.indexed.contains(file))
+                missing.add(path + "\t" + a.lastModifiedTime().toMillis() + "\t" + ((a.size() + 1023) / 1024));
+            if (cfg.ocr && queue.size() < cfg.batch && a.size() <= 50 * MB && imageFile(path) && needsOcr(file))
+                queue.add(file);
+        }
+        guard();
+        check();
+        saveCoverage(missing, remaining);
+    }
+
     static void coverage() throws Exception {
         final Set<String> seen = allPaths();
         List<String> missing = new ArrayList<>();
@@ -252,6 +291,10 @@ public class DeskUI extends DeskLibrary {
         guard();
         check();
         if (ct[1] > 0) throw new IOException("部分目录无法读取，文件名补查未更新。");
+        saveCoverage(missing, seen);
+    }
+
+    private static void saveCoverage(List<String> missing, Set<String> seen) throws Exception {
         LibraryStatus.replace(extra.toPath(), missing);
         names = missing;
         LibraryStatus.replace(absent.toPath(), new ArrayList<>(seen));
@@ -275,6 +318,12 @@ public class DeskUI extends DeskLibrary {
         String inline;
         String source = "索引";
         boolean ocrMatch;
+        boolean ocrPreview;
+        int matchCount;
+        int ocrPage;
+        boolean countComplete;
+        String matchTerm;
+        SearchMatch markup;
 
         Hit(Object d) throws Exception {
             doc = d;
@@ -296,7 +345,7 @@ public class DeskUI extends DeskLibrary {
             this.kb = kb;
             int dot = name.lastIndexOf('.');
             ext = dot < 0 ? "" : name.substring(dot + 1).toUpperCase(Locale.ROOT);
-            kind = ext.equals("PDF") ? 1 : ext.matches("XLS[XMB]?|CSV|ET|ODS") ? 2 : ext.matches("DOC[XM]?|RTF|TXT|WPS|ODT|MD") ? 3 : ext.matches("PPT[XM]?|DPS|ODP") ? 4 : 5;
+            kind = QueryFilters.kind(ext);
             date = time == 0 ? "" : String.format("%tF", new Date(time));
             size = kb >= 1024 ? String.format("%.1f MB", kb / 1024.0) : kb + " KB";
         }
@@ -345,8 +394,9 @@ public class DeskUI extends DeskLibrary {
             String detail = preview == null ? new File(h.path).getParent() : preview;
             if (detail != null) a.drawString(fit(a.getFontMetrics(), detail, w - 168, preview == null), 66, 51);
             a.drawString(h.date, w - 14 - a.getFontMetrics().stringWidth(h.date), 29);
-            String right = h.ocrMatch ? "OCR" : h.size;
-            if (h.ocrMatch) a.setColor(blue);
+            String right = h.matchCount > 0 ? (h.countComplete ? "" : "≥") + h.matchCount + " 处"
+                    : h.ocrMatch ? "OCR" : h.size;
+            if (h.ocrMatch || h.matchCount > 0) a.setColor(blue);
             a.drawString(right, w - 14 - a.getFontMetrics().stringWidth(right), 51);
             a.dispose();
         }
@@ -407,7 +457,13 @@ public class DeskUI extends DeskLibrary {
         JPanel tools = row(6);
         tools.setBorder(new EmptyBorder(6, 0, 0, 0));
         tools.add(syncLabel = label("", 12, false, hint));
-        tools.add(new Btn("设置中心", 1, ()->options()));
+        Btn saved = new Btn("收藏与历史", 0, () -> QueryPanel.library(false));
+        saved.setToolTipText("Ctrl + D 收藏当前查询，Ctrl + H 查看列表");
+        tools.add(saved);
+        Btn health = new Btn("索引体检", 0, () -> LibraryTools.inspect(null));
+        health.setToolTipText("检查索引、查找重复内容或查看排除建议");
+        tools.add(health);
+        tools.add(new Btn("设置中心", 1, DeskUI::options));
         tools.add(updateButton = new Btn(busy ? "停止任务" : "更新索引", 2, ()->refresh()));
         head.add(tools, "East");
         upper.add(head, "North");
@@ -423,8 +479,9 @@ public class DeskUI extends DeskLibrary {
                     aa(a);
                     a.setColor(hint);
                     a.setFont(font(15, false));
-                    String prompt = searchMode == Config.FRAGMENT ? "输入部分编号、型号或原文片段" :
-                        searchMode == Config.ADVANCED ? "例如 合同 AND 采购 或 4820*" : "输入中文词组、关键词或文件名";
+                    String prompt = new String[]{"输入中文词组、关键词或文件名", "输入部分编号、型号或原文片段",
+                        "例如 合同 AND 采购 或 4820*", "输入词组或型号，自动选择搜索方式",
+                        "例如 [A-Z]{2}-[0-9]{4}", "例如 采购 合同 -草稿"}[searchMode];
                     a.drawString(fit(a.getFontMetrics(), prompt, getWidth() - 6, false), 3, (getHeight() + a.getFontMetrics().getAscent() - a.getFontMetrics().getDescent()) / 2);
                     a.dispose();
                 }
@@ -437,7 +494,10 @@ public class DeskUI extends DeskLibrary {
         input.setBorder(null);
         input.getAccessibleContext().setAccessibleName("搜索本地文档");
         input.getDocument().addDocumentListener(new javax.swing.event.DocumentListener() {
-            public void changedUpdate(javax.swing.event.DocumentEvent e) { editedAt = System.nanoTime(); }
+            public void changedUpdate(javax.swing.event.DocumentEvent e) {
+                editedAt = System.nanoTime();
+                if (nextBatch != null) nextBatch.setVisible(!querying && !busy && continuation != null && last.equals(input.getText().trim()));
+            }
             public void insertUpdate(javax.swing.event.DocumentEvent e) { changedUpdate(e); }
             public void removeUpdate(javax.swing.event.DocumentEvent e) { changedUpdate(e); }
         });
@@ -453,13 +513,18 @@ public class DeskUI extends DeskLibrary {
         modePicker = DeskSettings.pick(searchMode, MODES);
         modePicker.getAccessibleContext().setAccessibleName("搜索模式");
         modePicker.setPreferredSize(new Dimension(136, 38));
-        modePicker.setToolTipText("连续词组用于快速搜索，精确片段会读取候选文件核对原文，高级语法支持 AND、OR 和通配符");
+        modePicker.setToolTipText("自动选择适合日常检索。精确片段、正则和多词组合会核验原文。");
         modePicker.addActionListener(e -> {
             searchMode = modePicker.getSelectedIndex();
+            if (searchMode == Config.ADVANCED) advancedFilters = advancedFilters.fileRulesOnly();
+            continuation = null;
+            refreshFilterButton();
             input.repaint();
             input.requestFocusInWindow();
-            if (!input.getText().trim().isEmpty()) submit();
-            else showHits();
+            hits.clear();
+            last = notice = "";
+            showHits();
+            submit();
         });
         right.add(modePicker);
         searchButton = new Btn("  搜索  ", 2, DeskUI::searchOrCancel);
@@ -473,12 +538,14 @@ public class DeskUI extends DeskLibrary {
             final int k = i;
             Btn b = new Btn(types[i], i == filter ? 1 : 0, ()->{
                 filter = k;
-                showHits();
+                applyScope();
             });
             chips.add(b);
             buttons.add(b);
         }
-        JPanel filters = row(6);
+        JPanel filters = row(4);
+        filters.add(filterButton = new Btn("筛选", 0, QueryPanel::filters));
+        refreshFilterButton();
         scopePicker = null;
         if (cfg.dirs.size() > 1) {
             String[] roots = new String[cfg.dirs.size() + 1];
@@ -503,17 +570,17 @@ public class DeskUI extends DeskLibrary {
         agePicker.addActionListener(e -> {
             if (updatingPickers) return;
             age = agePicker.getSelectedIndex();
-            showHits();
+            applyScope();
         });
         filters.add(agePicker);
-        JComboBox<String> order = compact(sort, new String[]{"默认排序","最新修改","名称顺序","文件大小"}, 120, "结果排序");
+        JComboBox<String> order = compact(sort, new String[]{"默认排序","最新修改","名称顺序","文件大小","已知命中数"}, 120, "结果排序");
         order.addActionListener(e -> { sort = order.getSelectedIndex(); showHits(); });
         filters.add(order);
         typePicker = compact(filter, types, 155, "按文件类型筛选");
         typePicker.addActionListener(e -> {
             if (updatingPickers) return;
             filter = typePicker.getSelectedIndex();
-            showHits();
+            applyScope();
         });
         JPanel collapsible = new JPanel(new CardLayout());
         collapsible.setOpaque(false);
@@ -537,7 +604,14 @@ public class DeskUI extends DeskLibrary {
         meta = label("", 13, true, hint);
         JPanel summary = pane(0, 4);
         summary.setBorder(new EmptyBorder(4, 8, 8, 6));
-        summary.add(meta, "North");
+        JPanel headline = pane(7, 0);
+        headline.add(meta);
+        nextBatch = new Btn("继续核验", 1, () -> submit(true));
+        nextBatch.setBorder(new EmptyBorder(4, 9, 4, 9));
+        nextBatch.setToolTipText("保留本页命中，继续核对下一批候选文件。Ctrl + J");
+        nextBatch.setVisible(false);
+        headline.add(nextBatch, "East");
+        summary.add(headline, "North");
         summary.add(detail = label("", 12, false, hint), "South");
         detail.setVisible(false);
         left.add(summary, "North");
@@ -615,7 +689,14 @@ public class DeskUI extends DeskLibrary {
         JPanel navigator = pane(4, 0);
         navigator.add(readerLabel = label("正文预览", 13, true, blue));
         JPanel find = row(4);
-        find.add(matchesLabel = label("", 12, false, hint));
+        find.add(matchesLabel = label("", 12, false, blue));
+        matchesLabel.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        matchesLabel.getAccessibleContext().setAccessibleName("查看命中位置");
+        matchesLabel.addMouseListener(new MouseAdapter() {
+            @Override public void mouseClicked(MouseEvent event) {
+                if (SwingUtilities.isLeftMouseButton(event)) MatchLocations.openList();
+            }
+        });
         find.add(previous = new Btn("↑", 0, () -> moveMatch(-1)));
         find.add(following = new Btn("↓", 0, () -> moveMatch(1)));
         previous.setToolTipText("上一个命中位置  Shift + F3");
@@ -651,7 +732,7 @@ public class DeskUI extends DeskLibrary {
         bottom.add(open);
         bottom.add(folder);
         scan = new Btn("OCR", 1, ()->manual());
-        scan.setToolTipText("识别当前图片或 PDF，未启用时打开设置中心");
+        scan.setToolTipText("本地识别当前图片，或选择 PDF 页码。失败项目可在设置中心重试。");
         bottom.add(scan);
         for (Btn b : new Btn[]{open, folder, scan}) b.setBorder(new EmptyBorder(9, 10, 9, 10));
         side.add(bottom, "South");
@@ -703,10 +784,15 @@ public class DeskUI extends DeskLibrary {
                 input.selectAll();
             }
         });
-        bind(main, "F3", () -> moveMatch(1));
-        bind(main, "shift F3", () -> moveMatch(-1));
-        bind(main, "control shift C", DeskUI::copyPath);
-        bind(main, "control ENTER", () -> launch(true));
+        bindSearch(main, "control G", MatchLocations::openList);
+        bindSearch(main, "control D", QueryPanel::bookmark);
+        bindSearch(main, "control H", () -> QueryPanel.library(true));
+        bindSearch(main, "control L", QueryPanel::filters);
+        bindSearch(main, "control J", () -> { if (!querying && continuation != null && !busy) submit(true); });
+        bindSearch(main, "F3", () -> moveMatch(1));
+        bindSearch(main, "shift F3", () -> moveMatch(-1));
+        bindSearch(main, "control shift C", DeskUI::copyPath);
+        bindSearch(main, "control ENTER", () -> launch(true));
         frame.setContentPane(main);
         frame.validate();
         split.setDividerLocation((int)((frame.getWidth() - 88) * (cfg.layout == 1 ? 0.66 : cfg.layout == 2 ? 0.43 : 0.56)));
@@ -721,6 +807,15 @@ public class DeskUI extends DeskLibrary {
         combo.getAccessibleContext().setAccessibleName(hintText);
         combo.setToolTipText(hintText);
         return combo;
+    }
+
+    private static void bindSearch(JComponent target, String key, Runnable action) {
+        bind(target, key, action);
+        // Focused text component shortcuts (for example Ctrl+H) win over window bindings.
+        for (JComponent child : new JComponent[]{input, content, results}) {
+            child.getInputMap().put(KeyStroke.getKeyStroke(key), key);
+            child.getActionMap().put(key, target.getActionMap().get(key));
+        }
     }
 
     static void bind(JComponent target, String key, Runnable action) {
@@ -759,27 +854,46 @@ public class DeskUI extends DeskLibrary {
         if (scopePicker != null) scopePicker.setToolTipText(root == null ? "筛选索引目录" : " " + root.getPath());
     }
 
+    static void refreshFilterButton() {
+        if (filterButton == null) return;
+        filterButton.setText(advancedFilters.active() ? "已筛选" : "筛选");
+        filterButton.mode = advancedFilters.active() ? 1 : 0;
+        filterButton.setToolTipText("按路径、扩展名、大小和排除词筛选   Ctrl + L");
+        filterButton.repaint();
+    }
+
     static void applyScope() {
-        // Fragment verification has a per-query budget, so a change of root needs a new search.
-        if (searchMode == Config.FRAGMENT && !input.getText().trim().isEmpty()) submit();
-        else showHits();
+        continuation = null;
+        refreshFilterButton();
+        if (advancedFilters != displayedFilters || !last.equals(input.getText().trim())) {
+            hits.clear();
+            last = notice = "";
+        }
+        showHits();
+        submit();
     }
 
     static void resetFilters() {
         updatingPickers = true;
         try {
             folderScope = age = filter = 0;
+            advancedFilters = QueryFilters.EMPTY;
+            continuation = null;
+            refreshFilterButton();
             if (scopePicker != null) scopePicker.setSelectedIndex(0);
             scopeTip();
             agePicker.setSelectedIndex(0);
         } finally { updatingPickers = false; }
     }
 
+    static boolean hasFilters() {
+        return filter != 0 || age != 0 || folderScope != 0 || advancedFilters.active();
+    }
+
     static void changeScope() {
-        if (filter != 0 || age != 0 || folderScope != 0) {
-            boolean requery = folderScope != 0;
+        if (hasFilters()) {
             resetFilters();
-            if (requery) applyScope(); else showHits();
+            applyScope();
         } else modePicker.setSelectedIndex(Config.FRAGMENT);
     }
 
@@ -787,12 +901,13 @@ public class DeskUI extends DeskLibrary {
         stats();
         tip.setText(busy ? "正在处理本地文档" : last.isEmpty() ? "从本地文档中查找内容" :
             hits.isEmpty() ? "没有找到匹配内容" : "当前筛选条件下没有结果");
-        searchHint.setText(busy ? "可输入关键词，完成后搜索" : searchMode == Config.FRAGMENT ?
-            "按原文核对编号、标点和中文片段" : "查找编号中段？试试「精确片段」");
+        String[] suggestions = {"查找编号中段？试试「精确片段」", "按原文核对编号、标点和中文片段",
+            "可组合 AND、OR 和通配符", "根据内容选择连续词组或精确片段",
+            "例如 [A-Z]{2}-[0-9]{4}，不匹配空文本", "用空格分隔必含词，减号后写排除词"};
+        searchHint.setText(busy ? "可输入关键词，完成后搜索" : suggestions[searchMode]);
         ArrayList<Hit> show = new ArrayList<>();
         int[] ct = new int[types.length];
-        long cutoff = age == 0 ? Long.MIN_VALUE : System.currentTimeMillis() -
-            TimeUnit.DAYS.toMillis(new int[]{0, 7, 30, 365}[age]);
+        long cutoff = age == displayedAge ? displayedCutoff : QueryFilters.cutoff(age, System.currentTimeMillis());
         File scope = selectedRoot();
         for (Hit h : hits) {
             if (h.time < cutoff || (scope != null && !new File(h.path).toPath().startsWith(scope.toPath()))) continue;
@@ -803,10 +918,11 @@ public class DeskUI extends DeskLibrary {
         if (sort == 1) show.sort((a,b) -> Long.compare(b.time, a.time));
         else if (sort == 2) show.sort((a,b) -> a.name.compareToIgnoreCase(b.name));
         else if (sort == 3) show.sort((a,b) -> Long.compare(b.kb, a.kb));
+        else if (sort == 4) show.sort((a,b) -> Integer.compare(b.matchCount, a.matchCount));
         for (int i = 0; i < 6; i++) {
             Btn b = chips.get(i);
             b.mode = filter == i ? 1 : 0;
-            b.setText(types[i] + (hits.size() > 0 ? "  " + ct[i] : ""));
+            b.setText(types[i] + (!hits.isEmpty() && (filter == 0 || filter == i) ? "  " + ct[i] : ""));
             b.repaint();
         }
         updatingPickers = true;
@@ -816,10 +932,14 @@ public class DeskUI extends DeskLibrary {
             typePicker.setModel(new DefaultComboBoxModel<>(labels));
             typePicker.setSelectedIndex(filter);
         } finally { updatingPickers = false; }
-        boolean filtered = filter != 0 || age != 0 || folderScope != 0;
+        boolean filtered = hasFilters();
+        boolean canContinue = continuation != null && last.equals(input.getText().trim());
+        nextBatch.setVisible(canContinue && !busy && !querying);
+        if (canContinue && show.isEmpty()) tip.setText("这批暂无匹配，可继续核验");
         helpAction.setVisible(!busy && !last.isEmpty() && (filtered || searchMode == Config.PHRASE));
         helpAction.setText(filtered ? "清除筛选条件" : "改用精确片段");
         meta.setText(last.isEmpty() ? "搜索结果" : show.size() + " 个结果    ·    " + status);
+        meta.setToolTipText(" " + meta.getText());
         detail.setVisible(!notice.isEmpty());
         detail.setText(notice);
         detail.setToolTipText(" " + notice);
@@ -841,12 +961,19 @@ public class DeskUI extends DeskLibrary {
         if (!querying) { submit(); return; }
         ++request;
         searching(false);
+        nextBatch.setVisible(continuation != null && last.equals(input.getText().trim()));
         meta.setText(last.isEmpty() ? "已停止搜索" : "已停止搜索，保留上次结果");
         input.requestFocusInWindow();
     }
 
-    static void submit() {
+    static void submit() { submit(false); }
+
+    static void submit(boolean more) {
         String term = input.getText().trim();
+        if (more && (querying || busy || continuation == null || !last.equals(term))) {
+            if (!busy && !querying && !term.isEmpty() && !term.equals(last)) submit();
+            return;
+        }
         if (busy) {
             deferredTerm = term;
             deferredMode = searchMode;
@@ -856,44 +983,85 @@ public class DeskUI extends DeskLibrary {
         int gen = ++request;
         int mode = searchMode;
         File scope = selectedRoot();
+        final boolean restored = restoring;
+        final int type = filter;
+        final int ageAtSearch = age;
+        final QueryFilters filters = advancedFilters;
+        if (!more) {
+            continuation = null;
+            queryCutoff = QueryFilters.cutoff(age, System.currentTimeMillis());
+        }
+        final long cutoff = queryCutoff;
         editedAt = System.nanoTime();
         notice = "";
-        if (term.isEmpty() || term.length() > (mode == Config.FRAGMENT ? FragmentSearch.MAX_LENGTH : 1024)) {
+        nextBatch.setVisible(false);
+        int limit = mode == Config.FRAGMENT || mode == Config.REGEX || mode == Config.TERMS
+                ? FragmentSearch.MAX_LENGTH : 1024;
+        if (term.isEmpty() || term.length() > limit) {
             searching(false);
             hits.clear();
             last = "";
-            if (!term.isEmpty()) notice = "请缩短搜索词，当前模式最多 " +
-                    (mode == Config.FRAGMENT ? FragmentSearch.MAX_LENGTH : 1024) + " 个字符";
+            if (!term.isEmpty()) notice = "请缩短搜索词，当前模式最多 " + limit + " 个字符";
             showHits();
             return;
         }
+        DeskSearch.Options options = new DeskSearch.Options();
+        options.cursor = more ? continuation : null;
+        if (mode != Config.ADVANCED) {
+            options.caseSensitive = filters.sensitive;
+            options.wholeWords = filters.words;
+            options.exclude = filters.exclude;
+        }
+        if (type != 0 || age != 0 || filters.active()) {
+            options.filter = (file, modified, bytes) -> filters.accept(file, modified, bytes, cutoff, type);
+            options.filterKey = filters.key(type, cutoff);
+        }
+        final String phase = more ? "正在继续核验" : "正在搜索";
         searching(true);
-        meta.setText(mode == Config.FRAGMENT ? "正在核对精确片段…" : "正在搜索…");
+        meta.setText(phase + "…");
         detail.setVisible(false);
         worker.submit(() -> {
             try {
                 DeskSearch task = new DeskSearch(() -> gen != request);
                 task.run(term, mode, stale, names, percent -> invokeLater(() -> {
-                    if (gen == request && querying) meta.setText("正在核对精确片段   " + percent + "%");
-                }), scope);
+                    if (gen == request && querying) meta.setText(phase + "   " + percent + "%");
+                }), scope, options);
                 invokeLater(() -> {
                     if (gen != request) return;
                     searching(false);
                     last = keyword = term;
-                    displayedMode = mode;
-                    status = MODES[mode] + "    ·    " + task.ms + " ms";
-                    notice = task.note;
-                    hits = task.hits;
+                    displayedMode = task.effectiveMode;
+                    displayedFilters = filters;
+                    displayedAge = ageAtSearch;
+                    displayedCutoff = cutoff;
+                    status = MODES[displayedMode] + "   ·   " + task.ms + " ms";
+                    notice = task.note == null ? "" : task.note;
+                    if (notice.startsWith("本批已核验 ") && task.next != null)
+                        notice = "可继续核验下一批";
+                    if (task.totalChecked > 0) {
+                        String count = "累计核验 " + task.totalChecked + " 份";
+                        if (task.totalSkipped > 0) count += "，跳过 " + task.totalSkipped + " 份";
+                        notice = notice.isEmpty() ? count : count + "   ·   " + notice;
+                    }
+                    continuation = task.next;
+                    Hit keep = more ? selected : null;
+                    if (more) hits.addAll(task.hits);
+                    else hits = task.hits;
                     showHits();
+                    if (keep != null) results.setSelectedValue(keep, true);
+                    if (!more && !restored && cfg.rememberQueries) QueryPanel.remember(term, mode);
                 });
             } catch (Throwable ex) {
                 invokeLater(() -> {
                     if (gen != request) return;
                     searching(false);
-                    hits.clear();
+                    if (!more) hits.clear();
                     last = term;
-                    status = "搜索未完成";
-                    notice = mode == Config.ADVANCED ? "请检查查询语法或缩短关键词" : "请检查索引状态，必要时重新更新索引";
+                    continuation = null;
+                    status = more ? "继续核验失败，已保留原结果" : "搜索未完成";
+                    notice = ex instanceof IllegalArgumentException && ex.getMessage() != null ? ex.getMessage()
+                            : mode == Config.ADVANCED ? "请检查查询语法或缩短关键词"
+                            : more ? "请重新提交查询" : "请检查索引状态，必要时重新更新索引";
                     showHits();
                 });
             }
@@ -904,20 +1072,31 @@ public class DeskUI extends DeskLibrary {
         return h != null && h.ext.matches("PDF|DOCX?|XLSX?|PPTX?|CSV|RTF|TXT|WPS|ET|DPS|ODT|ODS|ODP|PNG|JPE?G|BMP|GIF|TIF{1,2}|MP4|MP3");
     }
 
+    // The PDF text locator accepts a plain, case-insensitive substring only.
+    static boolean plainPdfLookup(Hit h) {
+        return !h.ocrPreview && !h.ocrMatch && !"文件名".equals(h.source)
+                && (h.markup == null || !h.markup.filename)
+                && (displayedMode == Config.PHRASE || displayedMode == Config.FRAGMENT)
+                && !displayedFilters.sensitive && !displayedFilters.words;
+    }
+
     static void launch(boolean locate) {
         Hit h = selected;
         if (h == null || busy) return;
         int ticket = ++openRequest;
-        String term = displayedMode == Config.ADVANCED ? "" : keyword;
+        String term = h.matchTerm != null && !h.matchTerm.isEmpty() ? h.matchTerm :
+            displayedMode == Config.PHRASE || displayedMode == Config.FRAGMENT ? keyword : "";
         Config cfgAtClick = cfg;
         boolean folderOnly = locate || !allowed(h);
         boolean reader = !folderOnly && h.kind == 1 && !cfgAtClick.pdfEditor.isEmpty();
-        boolean jump = reader && cfgAtClick.pdfJump && !term.isEmpty();
+        boolean textLookup = !term.isEmpty() && plainPdfLookup(h);
+        int pageAtClick = h.ocrMatch && cfgAtClick.ocr ? h.ocrPage : 0;
+        boolean jump = reader && cfgAtClick.pdfJump && (textLookup || pageAtClick > 0);
         File file = new File(h.path);
         if (jump) meta.setText("正在定位首个 PDF 命中页…");
         worker.execute(() -> {
             if (ticket != openRequest) return;
-            String cached = jump && cfgAtClick.ocr ? cache.get(id(file)) : null;
+            int recognizedPage = jump && pageAtClick > 0 && cache.containsKey(id(file)) ? pageAtClick : 0;
             opener.execute(() -> {
                 if (ticket != openRequest) return;
                 try {
@@ -927,9 +1106,10 @@ public class DeskUI extends DeskLibrary {
                     } else if (reader) {
                         File exe = PdfOpen.editor(cfgAtClick.pdfEditor);
                         int page = 0;
-                        if (jump) {
-                            page = PdfOpen.fromOcr(cached, term, cfgAtClick.pages);
-                            if (page == 0) page = PdfOpen.findPage(file, term, () -> ticket != openRequest);
+                        if (jump && (h.time <= 0 || h.time == file.lastModified())) {
+                            page = recognizedPage;
+                            if (textLookup) page = PdfOpen.findPage(file, term, () -> ticket != openRequest);
+                            if (h.time > 0 && h.time != file.lastModified()) page = 0;
                         }
                         if (ticket != openRequest || cfgAtClick != cfg || !canRead(file)) return;
                         new ProcessBuilder(PdfOpen.command(exe, file, page)).directory(exe.getParentFile()).start();
@@ -983,8 +1163,10 @@ public class DeskUI extends DeskLibrary {
         int token = ++view;
         selected = h;
         scan.setEnabled(h != null && imageFile(h.name) && !busy);
+        scan.setText(h != null && h.kind == 1 ? "OCR 页码" : "OCR");
         open.setToolTipText(h != null && h.kind == 1 && !cfg.pdfEditor.isEmpty() ?
-            (cfg.pdfJump ? "使用 PDF-XChange 打开首个命中页" : "使用 PDF-XChange 打开") : "使用系统默认应用打开");
+            (cfg.pdfJump && (plainPdfLookup(h) || h.ocrMatch && h.ocrPage > 0)
+                    ? "尝试用 PDF-XChange 打开命中页" : "使用 PDF-XChange 打开") : "使用系统默认应用打开");
         open.setEnabled(allowed(h));
         folder.setEnabled(h != null);
         title.setText(h == null ? "选中文件查看内容" : h.name);
@@ -999,9 +1181,9 @@ public class DeskUI extends DeskLibrary {
         following.setEnabled(false);
         readerLabel.setText("正文预览");
         matchesLabel.setText("");
-        matchesLabel.setToolTipText("当前预览片段中的命中位置，最多标记 250 处。");
+        matchesLabel.setToolTipText("点击查看命中位置和上下文，最多 250 处。Ctrl + G");
         if (h == null) {
-            content.setText("连续词组   快速查找中文短语\n\n精确片段   核对词中编号、标点和跨行中文，如 4820 或 QZ-B011\n\n高级语法   支持 4820* 或 合同 AND 采购\n\n选中结果后用 F3 切换预览中的命中位置，按 Ctrl + Shift + C 复制文件路径。");
+            content.setText("自动选择   输入中文、型号或编号，自动选择检索方式\n\n精确片段   核对原文，支持标点和跨行中文\n\n多词组合   采购 合同 -草稿\n\n正则表达式   [A-Z]{2}-[0-9]{4}\n\n高级语法   4820* 或 合同 AND 采购\n\nF3 切换命中    Ctrl + L 筛选\nCtrl + D 收藏    Ctrl + H 历史");
             content.setCaretPosition(0);
             return;
         }
@@ -1014,6 +1196,13 @@ public class DeskUI extends DeskLibrary {
             invokeLater(() -> {
                 if (view != token) return;
                 readerLabel.setText(p.source);
+                readerLabel.setToolTipText(" " + p.source + "   ·   " + h.size +
+                        (h.matchCount > 0 ? "   ·   " + (h.countComplete ? "" : "至少 ") + h.matchCount + " 处命中" : ""));
+                if (h.matchCount <= 0 && !p.ranges.isEmpty()) {
+                    h.matchCount = p.ranges.size();
+                    h.countComplete = false;
+                    results.repaint();
+                }
                 content.setText(p.text);
                 content.setCaretPosition(0);
                 for (int[] range : p.ranges) {
@@ -1070,7 +1259,7 @@ public class DeskUI extends DeskLibrary {
             long now = System.nanoTime();
             if ((frame.isFocused() && !focusIdle()) || (editedAt != 0 && now - editedAt < TimeUnit.SECONDS.toNanos(60))) return;
             boolean timed = cfg.interval > 0 && System.currentTimeMillis() >= next;
-            if (timed || (monitor != null && monitor.due(now))) refresh(true);
+            if (timed || (monitor != null && monitor.due(now))) refresh(true, !timed, false);
         });
         auto.start();
     }
@@ -1092,6 +1281,8 @@ public class DeskUI extends DeskLibrary {
         stop = space = false;
         stage = action;
         busy = true;
+        continuation = null;
+        nextBatch.setVisible(false);
         request++;
         view++;
         searching(false);
@@ -1117,12 +1308,23 @@ public class DeskUI extends DeskLibrary {
             return;
         }
         Hit h = selected;
+        String pages = h.kind == 1 ? LibraryTools.pages() : "";
+        if (pages == null || busy || selected != h) return;
         begin("正在本机识别  " + h.name);
         worker.submit(()->{
             try {
-                String text = recognize(new File(h.path));
+                String text = recognize(new File(h.path), pages);
                 indexSize = LibraryStatus.used();
                 invokeLater(()->{
+                    if (!text.isEmpty() || h.ocrMatch) {
+                        h.preview = h.inline = h.matchTerm = null;
+                        h.markup = null;
+                        h.ocrPage = h.matchCount = 0;
+                        h.countComplete = h.ocrMatch = false;
+                        h.ocrPreview = true;
+                        h.source = "OCR";
+                        results.repaint();
+                    }
                     done(text.isEmpty() ? "未识别到文字" : "OCR 已完成，可用连续词组检索");
                     preview(selected);
                 });
@@ -1137,7 +1339,9 @@ public class DeskUI extends DeskLibrary {
 
     static void refresh() { refresh(false); }
 
-    static void refresh(boolean background) {
+    static void refresh(boolean background) { refresh(background, false, false); }
+
+    static void refresh(boolean background, boolean changedOnly, boolean repair) {
         if (cfg.dirs.isEmpty()) {
             if (!background) options();
             return;
@@ -1149,9 +1353,9 @@ public class DeskUI extends DeskLibrary {
             stats();
             return;
         }
-        if (monitor != null) monitor.beginUpdate();
+        IndexDelta pending = monitor == null ? null : monitor.beginUpdate();
         autoPaused = false;
-        begin("正在准备增量更新");
+        begin(repair ? "正在修复索引" : "正在准备增量更新");
         hits.clear();
         final String previousQuery = last;
         last = notice = "";
@@ -1169,15 +1373,17 @@ public class DeskUI extends DeskLibrary {
                 check();
                 LibraryStatus.begin();
                 began = true;
-                update();
+                if (repair) repair();
+                else if (changedOnly && pending != null) update(pending);
+                else update();
                 check();
                 stage = "正在核对索引和文件名";
-                coverage();
+                coverage(!repair && changedOnly ? appliedDelta : null);
                 for (File f : queue) {
                     check();
                     stage = "正在本机识别  " + (ok + fail + 1) + " / " + queue.size();
                     try {
-                        recognize(f);
+                        recognizeQueued(f);
                         ok++;
                     } catch (Exception e) {
                         check();
@@ -1185,8 +1391,9 @@ public class DeskUI extends DeskLibrary {
                     }
                 }
                 check();
-                action = "已更新";
-                message = "已更新 " + rootsDone + " 个目录" +
+                boolean partial = !repair && changedOnly && appliedDelta != null;
+                action = repair ? "已修复" : partial ? "局部更新" : "已更新";
+                message = (partial ? "已核对 " + appliedDelta.files.size() + " 个文件变动" : action + " " + rootsDone + " 个目录") +
                     (indexWarnings == 0 ? "" : "  ·  解析警告 " + indexWarnings) +
                     (ok + fail == 0 ? "" : "  ·  OCR 成功 " + ok + "，失败 " + fail);
                 success = true;
@@ -1216,12 +1423,15 @@ public class DeskUI extends DeskLibrary {
                 total = newCount;
                 indexSize = b;
                 lastUpdate = latest;
-                boolean queued = deferredTerm != null;
-                if (!queued && complete && !input.getText().trim().isEmpty() && (!background || previousQuery.equals(input.getText().trim()))) {
-                    deferredTerm = input.getText().trim();
+                // Don't search unsubmitted edits or put a cleared query back in history on refresh.
+                boolean resume = deferredTerm == null && complete && !previousQuery.isEmpty()
+                        && previousQuery.equals(input.getText().trim());
+                if (resume) {
+                    deferredTerm = previousQuery;
                     deferredMode = searchMode;
                 }
-                done(result);
+                restoring = resume;
+                try { done(result); } finally { restoring = false; }
                 if (!complete) {
                     detail.setVisible(true);
                     detail.setText(autoPaused ? "自动更新已暂停，请手动更新重试" : "可继续搜索，重新更新后核对文件变化");
@@ -1289,6 +1499,7 @@ public class DeskUI extends DeskLibrary {
                     if (optionsFirst) invokeLater(()->options());
                     schedule();
                     PortableUpdates.schedule();
+                    IdleMemory.start();
                     new javax.swing.Timer(1200, (e)->{
                         WakeSupport.receiveRequest();
                         if (busy) stats();
