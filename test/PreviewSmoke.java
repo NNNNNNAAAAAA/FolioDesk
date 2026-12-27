@@ -238,6 +238,147 @@ public final class PreviewSmoke {
         } catch (IOException expected) {}
     }
 
+    private static void bitmap() throws Exception {
+        BufferedImage small = new BufferedImage(13, 9, BufferedImage.TYPE_INT_RGB);
+        small.setRGB(1, 0, 0xFFFFFF);
+        small.setRGB(11, 8, 0x808080);
+        ByteArrayOutputStream data = new ByteArrayOutputStream();
+        ViewOcr.grayBitmap(small, data);
+        expect(data.size() == ViewOcr.bitmapLength(13, 9) && data.size() == 1078 + 16 * 9, "Padded row length");
+        BufferedImage check = ImageIO.read(new ByteArrayInputStream(data.toByteArray()));
+        // getRGB() gamma-converts TYPE_BYTE_GRAY. Check the transmitted grayscale
+        // samples and coordinates directly in the decoded raster.
+        expect(check.getWidth() == 13 && check.getHeight() == 9 && check.getRaster().getSample(1, 0, 0) == 255
+                && check.getRaster().getSample(11, 8, 0) == 128 && check.getRaster().getSample(1, 8, 0) == 0,
+                "Grayscale row order");
+        expect(PreviewPipe.lowMemory(585L << 20, 16L << 30, 128L << 20)
+                && PreviewPipe.lowMemory(6L << 30, 16L << 30, 56L << 20)
+                && !PreviewPipe.lowMemory(6L << 30, 16L << 30, 128L << 20), "Pressure selection");
+        long sent = ViewOcr.bitmapLength(1700, 1050);
+        expect(sent < (2L << 20), "Compact transfer limit");
+    }
+
+    private static VisualPage page(PreviewPipe request) throws Exception {
+        CompletableFuture<VisualPage> rendered = new CompletableFuture<>();
+        request.preview(rendered::complete, m -> rendered.completeExceptionally(new IOException(m)));
+        return rendered.get(32, TimeUnit.SECONDS);
+    }
+
+    private static List<VisualPage.Spot> locate(PreviewPipe request, VisualPage page, String term, int budget) throws Exception {
+        CompletableFuture<List<VisualPage.Spot>> words = new CompletableFuture<>();
+        request.boxes(page.image, page.page, term, budget, words::complete, m -> words.completeExceptionally(new IOException(m)));
+        return words.get(32, TimeUnit.SECONDS);
+    }
+
+    private static void pressure() throws Exception {
+        System.setProperty("desk.preview.compact", "true");
+        expect(PreviewPipe.compact(), "Low-memory reader was not selected");
+        float scale = VisualPage.scale(2450, 2100, 1);
+        expect(2450 * 2100 * scale * scale < 1_900_000 && 2450 * scale <= 1800, "Compact render budget");
+        File file = root.resolve("定位压力.png").toFile();
+        BufferedImage sample = new BufferedImage(1201, 490, BufferedImage.TYPE_INT_RGB);
+        Graphics2D g = sample.createGraphics();
+        try {
+            g.setColor(Color.WHITE);
+            g.fillRect(0, 0, sample.getWidth(), sample.getHeight());
+            g.setColor(Color.BLACK);
+            g.setFont(new java.awt.Font("Microsoft YaHei", java.awt.Font.PLAIN, 42));
+            g.drawString(CHINESE, 100, 140);
+            g.drawString("验收报告", 100, 360);
+        } finally { g.dispose(); }
+        ImageIO.write(sample, "png", file);
+        PreviewPipe cold = new PreviewPipe(hit(file), CHINESE, 0, true);
+        CompletableFuture<String> timed = new CompletableFuture<>();
+        java.util.concurrent.atomic.AtomicInteger reads = new java.util.concurrent.atomic.AtomicInteger();
+        cold.preview(5, page -> { reads.incrementAndGet(); timed.complete("Unexpected result"); },
+                note -> { reads.incrementAndGet(); timed.complete(note); });
+        expect(timed.get(6, TimeUnit.SECONDS).contains("超时"), "No deadline during initial render");
+        PreviewPipe request = new PreviewPipe(hit(file), CHINESE, 0, true);
+        VisualPage page = page(request);
+        java.util.concurrent.atomic.AtomicInteger delivered = new java.util.concurrent.atomic.AtomicInteger();
+        CompletableFuture<String> first = new CompletableFuture<>();
+        long started = System.nanoTime();
+        // Force a real cold start to outlive its budget without allocating system memory.
+        request.boxes(page.image, 1, CHINESE, 75, result -> {
+            delivered.incrementAndGet(); first.complete("Unexpected result");
+        }, message -> { delivered.incrementAndGet(); first.complete(message); });
+        expect(first.get(6, TimeUnit.SECONDS).contains("重试"), "No retry after deadline");
+        long elapsed = (System.nanoTime() - started) / 1000000;
+        expect(page.image != null && page.image.getWidth() == 1201, "Original page lost");
+        long retried = System.nanoTime();
+        List<VisualPage.Spot> matches = locate(request, page, CHINESE, 24000);
+        long recovered = (System.nanoTime() - retried) / 1000000;
+        expect(matches.size() == 1 && matches.get(0).boxes.get(0).getCenterY() < 160, "OCR retry");
+        long now = System.nanoTime();
+        for (int i = 0; i < 10; i++) {
+            List<VisualPage.Spot> next = locate(request, page, "验收报告", 3500);
+            expect(next.size() == 1 && next.get(0).boxes.get(0).getCenterY() > 290, "Repeated page lookup");
+        }
+        long reused = (System.nanoTime() - now) / 1000000;
+        expect(reads.get() == 1 && delivered.get() == 1 && reused < 3500, "Late callback or repeated OCR");
+        Files.setLastModifiedTime(file.toPath(), java.nio.file.attribute.FileTime.fromMillis(file.lastModified() - 15000));
+        try {
+            locate(request, page, CHINESE, 4000);
+            throw new AssertionError("Reused an outdated page");
+        } catch (ExecutionException expected) { expect(expected.getCause().getMessage().contains("改变"), "Unexpected stale error"); }
+        request.cancel();
+        System.out.println("PASS: pressure, timeout=" + elapsed + "ms, retry=" + recovered + "ms, ten reuses="
+                + reused + "ms, one callback, stale page rejected, heap=" + (Runtime.getRuntime().maxMemory() >> 20) + " MiB");
+    }
+
+    /** End-to-end test of the two coordinate frames, using only generated pages. */
+    private static void columns() throws Exception {
+        String[] words = {"银杉项目", "采购合同", "验收报告", "金属制品", "库存清单", "复核完成"};
+        DeskLibrary.readCache();
+        int exact = 0, positioned = 0;
+        for (int angle : new int[]{0, -4}) {
+            File file = root.resolve("双栏" + angle + ".png").toFile();
+            BufferedImage sample = new BufferedImage(1360, 672, BufferedImage.TYPE_INT_RGB);
+            Graphics2D g = sample.createGraphics();
+            try {
+                g.setColor(Color.WHITE);
+                g.fillRect(0, 0, sample.getWidth(), sample.getHeight());
+                g.rotate(Math.toRadians(angle), 680, 336);
+                g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+                g.setColor(Color.BLACK);
+                for (int i = 0; i < words.length; i++) {
+                    int size = (angle == 0 ? 18 : 23) + i % 3;
+                    g.setFont(new Font("Microsoft YaHei", Font.PLAIN, size));
+                    g.drawString(words[i], 162 + 640 * (i / 3), 130 + 167 * (i % 3));
+                }
+            } finally { g.dispose(); }
+            ImageIO.write(sample, "png", file);
+            sample.flush();
+            DeskLibrary.recognize(file);
+            DeskLibrary.readCache();
+            String body = DeskLibrary.cache.get(DeskLibrary.id(file));
+            PreviewPipe request = new PreviewPipe(hit(file), words[0], 0, true);
+            try {
+                VisualPage page = page(request);
+                for (int i = 0; i < words.length; i++) {
+                    boolean recognized = DeskLibrary.findOcr(body, words[i]) != null;
+                    if (recognized) exact++;
+                    List<VisualPage.Spot> matches = locate(request, page, words[i], PreviewPipe.BOX_BUDGET);
+                    expect(matches.size() == (recognized ? 1 : 0), "Cache and word boxes disagree");
+                    if (!recognized) continue;
+                    int ink = 0;
+                    for (Rectangle r : matches.get(0).boxes) {
+                        expect(Math.abs(r.getCenterX() - (215 + 640 * (i / 3))) < 125 &&
+                                Math.abs(r.getCenterY() - (120 + 167 * (i % 3))) < 73, "Wrong column or row");
+                        for (int y = r.y; y < r.y + r.height; y++)
+                            for (int x = r.x; x < r.x + r.width; x++)
+                                if ((page.image.getRGB(x, y) & 255) < 128) ink++;
+                    }
+                    expect(ink > 35, "Highlight missed the glyphs");
+                    positioned++;
+                }
+            } finally { request.cancel(); }
+        }
+        // OS language packs vary. Report the exact counts even on failure.
+        System.out.println("Dual-column Chinese OCR, cache=" + exact + "/12, located=" + positioned + "/12");
+        expect(exact >= 10 && positioned == exact, "Too few aligned Chinese terms");
+    }
+
     private static void ocr(boolean chinese) throws Exception {
         String term = chinese ? CHINESE : "DOCUMENT";
         for (int angle : new int[]{0, 7}) {
@@ -427,8 +568,8 @@ public final class PreviewSmoke {
         DeskStart.Config conf = new DeskStart.Config();
         conf.dirs.add(root.toFile());
         conf.reserve = 2;
-        conf.ocr = mode.equals("zh") || mode.equals("ocr");
-        conf.language = "zh".equals(mode) ? "zh-Hans-CN" : "en-US";
+        conf.ocr = mode.equals("zh") || mode.equals("ocr") || mode.equals("pressure") || mode.equals("columns");
+        conf.language = mode.equals("ocr") ? "en-US" : "zh-Hans-CN";
         conf.validate();
         conf.save();
         DeskLibrary.cfg = DeskStart.Config.load();
@@ -436,6 +577,9 @@ public final class PreviewSmoke {
         DeskLibrary.temp = Files.createDirectory(profile.resolve("temp")).toFile();
         DeskLibrary.dir = Files.createDirectory(profile.resolve("indexes")).toFile();
         parser();
+        bitmap();
+        if (mode.equals("pressure")) { pressure(); return; }
+        if (mode.equals("columns")) { columns(); return; }
         if (conf.ocr) {
             ocr(mode.equals("zh"));
             System.out.println("PASS: real Windows OCR word positions, including skew, " + conf.language);

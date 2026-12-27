@@ -1,8 +1,59 @@
 # SPDX-License-Identifier: EPL-1.0
 # Run with PowerShell 7 from a clean checkout. Only application code is distributed.
 [CmdletBinding()]
-param([string]$JdkHome = $env:JAVA_HOME)
+param(
+    [string]$JdkHome = $env:JAVA_HOME,
+    [switch]$RequireSignature,
+    [string]$SigningThumbprint,
+    [uri]$TimestampUrl
+)
 $ErrorActionPreference = 'Stop'
+# Explicit opt-in only. Do not select an arbitrary key or accept a PFX password.
+$sign = $RequireSignature -or $PSBoundParameters.ContainsKey('SigningThumbprint') -or $PSBoundParameters.ContainsKey('TimestampUrl')
+if ($sign) {
+    if ($SigningThumbprint -notmatch '\A[0-9a-f]{40}\z') { throw 'A signing certificate thumbprint is required' }
+    if (!$TimestampUrl -or !$TimestampUrl.IsAbsoluteUri -or $TimestampUrl.Scheme -ne 'https' -or
+        $TimestampUrl.UserInfo -or $TimestampUrl.Fragment) { throw 'An HTTPS RFC 3161 timestamp URL is required' }
+    $now = Get-Date
+    $keys = @(Get-ChildItem -LiteralPath 'Cert:\CurrentUser\My' -CodeSigningCert | Where-Object {
+        $_.Thumbprint -eq $SigningThumbprint -and $_.HasPrivateKey -and $_.NotBefore -le $now -and
+        $_.NotAfter -gt $now -and $_.Subject -ne $_.Issuer
+    })
+    if ($keys.Count -ne 1 -or !$keys[0].Verify()) { throw 'A valid, trusted code-signing key is required' }
+    $signTool = (Get-Command signtool.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $sdk = Get-AuthenticodeSignature -LiteralPath $signTool
+    if ($sdk.Status -ne 'Valid' -or $sdk.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation(,|$)') {
+        throw 'Use SignTool from a trusted Microsoft Windows SDK installation'
+    }
+} else {
+    Write-Warning 'Unsigned build. No publisher certificate or Authenticode timestamp.'
+}
+
+function Add-FolioSignature([string]$Path) {
+    if (!$sign) { return }
+    & $signTool sign /s My /sha1 $SigningThumbprint /fd SHA256 /tr $TimestampUrl.AbsoluteUri /td SHA256 $Path
+    if ($LASTEXITCODE -ne 0) { throw 'Authenticode signing failed' }
+    & $signTool verify /pa /all /tw $Path
+    if ($LASTEXITCODE -ne 0) { throw 'Authenticode verification failed' }
+    $verified = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($verified.Status -ne 'Valid' -or $verified.SignatureType -ne 'Authenticode' -or
+        $verified.SignerCertificate.Thumbprint -ne $SigningThumbprint -or !$verified.TimeStamperCertificate) {
+        throw 'Missing or unexpected publisher signature or timestamp'
+    }
+}
+
+# The launcher embeds the hash of the exact app inventory, including the OCR
+# script after signing. The outer manifest then covers the final launcher.
+function Get-FolioManifest([string]$Folder, [string]$Base) {
+    $inventory = [Collections.Generic.SortedDictionary[string,string]]::new([StringComparer]::Ordinal)
+    foreach ($file in (Get-ChildItem -LiteralPath $Folder -File -Recurse -Force)) {
+        $rel = $file.FullName.Substring($Base.Length + 1).Replace('\', '/')
+        $inventory.Add($rel, (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant())
+    }
+    $manifest = [Text.StringBuilder]::new()
+    foreach ($item in $inventory.GetEnumerator()) { [void]$manifest.Append($item.Value + '  ' + $item.Key + [char]10) }
+    return $manifest.ToString()
+}
 $root = Split-Path $PSScriptRoot -Parent
 $version = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'VERSION') -Raw).Trim()
 if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid version' }
@@ -36,8 +87,13 @@ $javaFiles = @(Get-ChildItem -LiteralPath $src -Filter '*.java' -File | ForEach-
 & $javac -encoding UTF-8 -proc:none -source 8 -target 8 -cp "$pdf;$jna;$lucene" -d $classes @javaFiles
 if ($LASTEXITCODE -ne 0) { throw 'Compilation failed' }
 Copy-Item -LiteralPath (Join-Path $src 'DeskOCR.ps1') -Destination $classes
+Add-FolioSignature (Join-Path $classes 'DeskOCR.ps1')
+$appBytes = [Text.Encoding]::UTF8.GetBytes((Get-FolioManifest $classes $bundle))
+$stream = [IO.MemoryStream]::new($appBytes, $false)
+try { $appHash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant() }
+finally { $stream.Dispose() }
 $info = Join-Path $work 'BuildInfo.cs'
-[IO.File]::WriteAllText($info,('[assembly:System.Reflection.AssemblyVersion("' + $version + '.0")] internal static class BuildInfo { internal const string Version = "' + $version + '"; }'))
+[IO.File]::WriteAllText($info,('[assembly:System.Reflection.AssemblyVersion("' + $version + '.0")] internal static class BuildInfo { internal const string Version = "' + $version + '"; internal const string AppHash = "' + $appHash + '"; }'))
 $opts = @('/nologo','/optimize+','/platform:x64','/codepage:65001','/utf8output',
     '/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll',
     '/r:System.Web.Extensions.dll','/r:System.Windows.Forms.dll','/r:System.Drawing.dll')
@@ -45,6 +101,7 @@ $launcher = Join-Path $PSScriptRoot 'Portable.cs'
 $exe = Join-Path $bundle 'FolioDesk.exe'
 & $csc @opts /target:winexe "/out:$exe" $launcher $info
 if ($LASTEXITCODE -ne 0) { throw 'Windows launcher compilation failed' }
+Add-FolioSignature $exe
 foreach ($doc in @('LICENSE','THIRD_PARTY.md')) { Copy-Item -LiteralPath (Join-Path $root $doc) -Destination $bundle }
 foreach ($doc in @('VERSION','START.txt')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $doc) -Destination $bundle }
 # Include the corresponding FolioDesk source and its build recipe; never copy the workspace.
@@ -69,22 +126,19 @@ $unexpected = Get-ChildItem $bundle -File -Recurse | Where-Object {
 }
 if ($unexpected) { throw 'Unexpected runtime, personal data or binary' }
 # Keep a complete canonical file inventory to protect modified or augmented versions during cleanup.
-$inventory = [Collections.Generic.SortedDictionary[string,string]]::new([StringComparer]::Ordinal)
-foreach ($file in (Get-ChildItem -LiteralPath $bundle -File -Recurse -Force)) {
-    $rel = $file.FullName.Substring($bundle.Length + 1).Replace('\', '/')
-    $inventory.Add($rel, (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant())
-}
-$manifest = [Text.StringBuilder]::new()
-foreach ($item in $inventory.GetEnumerator()) { [void]$manifest.Append($item.Value + '  ' + $item.Key + [char]10) }
-[IO.File]::WriteAllText((Join-Path $bundle 'MANIFEST.sha256'), $manifest.ToString(), [Text.UTF8Encoding]::new($false))
-$zip = Join-Path $dist ("FolioDesk-" + $version + "-windows-x64.zip")
-if (Test-Path -LiteralPath $zip) { throw 'An archive for this version already exists in dist' }
+[IO.File]::WriteAllText((Join-Path $bundle 'MANIFEST.sha256'), (Get-FolioManifest $bundle $bundle), [Text.UTF8Encoding]::new($false))
+$name = "FolioDesk-$version-windows-x64.zip"
+$target = Join-Path $dist $name
+if ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath "$target.sha256")) { throw 'An archive or checksum for this version already exists in dist' }
+$zip = Join-Path $work $name
 [IO.Compression.ZipFile]::CreateFromDirectory($bundle, $zip, [IO.Compression.CompressionLevel]::Optimal, $true)
 $hash = (Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant()
-[IO.File]::WriteAllText("$zip.sha256", ($hash + '  ' + [IO.Path]::GetFileName($zip) + [Environment]::NewLine))
 $tester = Join-Path $work 'CheckUpdate.exe'
 & $csc @opts /target:exe /define:TESTING "/out:$tester" $launcher $info
 if ($LASTEXITCODE -ne 0) { throw 'Updater harness compilation failed' }
 & $tester --test-update $zip
 if ($LASTEXITCODE -ne 0) { throw 'Update checks failed' }
+[IO.File]::WriteAllText("$zip.sha256", ($hash + '  ' + $name + [Environment]::NewLine))
+[IO.File]::Move("$zip.sha256", "$target.sha256")
+[IO.File]::Move($zip, $target)
 Write-Host "Verified Windows x64 release $version / SHA-256 $hash"

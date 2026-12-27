@@ -207,9 +207,9 @@ internal static class Portable {
         try {
             string stage = Join(tmp, "next");
             Extract(path, "FolioDesk", stage, 48 * MB);
-            Check(File.Exists(Join(stage, "FolioDesk.exe")) && File.Exists(Join(stage, "app", "DeskUI.class")) &&
-                File.Exists(Join(stage, "app", "DeskStart.class")) && File.Exists(Join(stage, "LICENSE")) &&
-                File.ReadAllText(Join(stage, "VERSION")).Trim() == tag.Substring(1), "更新内容不完整。");
+            var content = new Inventory();
+            content.Scan(stage, stage, 0);
+            Check(content.Verified(stage, tag), "更新包内的文件与清单不一致。");
             string versions = Join(root, "versions");
             Directory.CreateDirectory(versions);
             Check((File.GetAttributes(versions) & FileAttributes.ReparsePoint) == 0, "版本目录无效。");
@@ -434,6 +434,12 @@ internal static class Portable {
             return result.ToString();
         }
 
+        internal string Fingerprint() {
+            using (var sha = SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(Text())))
+                    .Replace("-", "").ToLowerInvariant();
+        }
+
         internal bool Verified(string top, string tag) {
             if (!files.ContainsKey("FolioDesk.exe") || !files.ContainsKey("app/DeskUI.class") ||
                 !files.ContainsKey("app/DeskStart.class") || !files.ContainsKey("LICENSE") ||
@@ -442,9 +448,7 @@ internal static class Portable {
             string known;
             if (Legacy.TryGetValue(tag,out known)) {
                 if (File.Exists(manifest)) return false;
-                using (var sha = SHA256.Create())
-                    return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(Text())))
-                        .Replace("-", "").ToLowerInvariant() == known;
+                return Fingerprint() == known;
             }
             return Parse(tag) >= new Version(1,6,0) && File.Exists(manifest) &&
                    new FileInfo(manifest).Length <= MB && File.ReadAllText(manifest,Encoding.UTF8) == Text();
@@ -564,7 +568,15 @@ internal static class Portable {
         } catch { return false; }
     }
 
+    static void CheckApplication(string top) {
+        var inv = new Inventory();
+        inv.Scan(top, Join(top, "app"), 0);
+        Check(inv.files.ContainsKey("app/DeskOCR.ps1") && inv.Fingerprint() == BuildInfo.AppHash,
+              "应用文件与启动器不匹配，请重新解压完整便携包。");
+    }
+
     static void RunEngine(bool verify) {
+        CheckApplication(here);
         Prepare();
         progress("正在启动本地搜索…");
         string cp = Join(here, "app") + ";lib/*;lang";
@@ -654,6 +666,17 @@ internal static class Portable {
                     File.Move(startClass,startClass + ".held");
                     Check(!Prepared(tag),"A damaged update was considered ready");
                     File.Move(startClass + ".held",startClass);
+                    string activeDir = Join(root, "versions", tag);
+                    CheckApplication(activeDir);
+                    byte[] original = File.ReadAllBytes(startClass);
+                    byte[] changed = (byte[])original.Clone();
+                    changed[changed.Length - 1] ^= 1;
+                    File.WriteAllBytes(startClass,changed);
+                    rejected = false;
+                    try { CheckApplication(activeDir); } catch (InvalidDataException) { rejected=true; }
+                    Check(rejected,"A modified class was accepted");
+                    File.WriteAllBytes(startClass,original);
+                    CheckApplication(activeDir);
                     rejected = false;
                     try { Stage(zip,tag,digest,size,Current); } catch (InvalidDataException) { rejected=true; }
                     Check(rejected,"Rollback accepted");

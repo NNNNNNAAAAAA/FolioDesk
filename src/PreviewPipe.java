@@ -25,6 +25,24 @@ final class PreviewPipe {
             r -> daemon(r, "FolioDesk preview timeout"));
     static { WATCH.setRemoveOnCancelPolicy(true); }
 
+    static boolean lowMemory(long free, long total, long availableHeap) {
+        long mb = 1024L * 1024;
+        return availableHeap < 64 * mb || (free >= 0 && total > 0 && free < Math.min(total / 8, 1024 * mb));
+    }
+
+    static boolean compact() {
+        if (Boolean.getBoolean("desk.preview.compact")) return true;
+        Runtime rt = Runtime.getRuntime();
+        long available = rt.maxMemory() - (rt.totalMemory() - rt.freeMemory());
+        try {
+            com.sun.management.OperatingSystemMXBean os = (com.sun.management.OperatingSystemMXBean)
+                    java.lang.management.ManagementFactory.getOperatingSystemMXBean();
+            return lowMemory(os.getFreePhysicalMemorySize(), os.getTotalPhysicalMemorySize(), available);
+        } catch (RuntimeException | LinkageError unsupported) {
+            return lowMemory(-1, 0, available);
+        }
+    }
+
     /** Hold only the warmed JVM for one reader. A completed request owns no open document. */
     static final class Session implements AutoCloseable {
         private File file;
@@ -62,13 +80,29 @@ final class PreviewPipe {
             return true;
         }
 
-        synchronized void retire() {
-            if (idle == null) return;
-            final Process previous = idle;
-            idle = null;
-            ++generation;
-            timer.cancel(false);
-            WATCH.execute(() -> dispose(previous));
+        private synchronized Process detach() {
+            Process previous = idle;
+            if (previous != null) {
+                idle = null;
+                ++generation;
+                timer.cancel(false);
+            }
+            return previous;
+        }
+
+        void retire() {
+            final Process previous = detach();
+            if (previous != null) WATCH.execute(() -> dispose(previous));
+        }
+
+        // Called only on the serial preview worker. Do not start Windows OCR
+        // while the isolated renderer still owns its heap and document fonts.
+        void releaseBeforeOcr() throws IOException {
+            Process previous = detach();
+            if (previous != null) {
+                dispose(previous);
+                if (previous.isAlive()) throw new IOException("预览正在释放内存，请稍后点击词框");
+            }
         }
 
         @Override public synchronized void close() {
@@ -102,8 +136,16 @@ final class PreviewPipe {
         this.scan = scan;
     }
 
+    static final int BOX_BUDGET = 24000;
+    private javax.swing.Timer readDeadline;
+    private volatile BoxAttempt box;
+    private volatile PageWords words;
+
     synchronized void cancel() {
         cancelled = true;
+        finishRead();
+        cancelBoxes();
+        words = null;
         Process process = child;
         if (process != null) WATCH.execute(() -> { if (process.isAlive()) process.destroyForcibly(); });
     }
@@ -156,22 +198,132 @@ final class PreviewPipe {
     }
 
     void preview(Consumer<VisualPage> ok, Consumer<String> error) {
+        preview(hit.kind == 1 ? 42000 : 26000, ok, error);
+    }
+
+    // Reading has its own wall-clock limit, including queueing and JVM startup.
+    // The process watchdog alone cannot cover either of these stages.
+    synchronized void preview(int budgetMs, Consumer<VisualPage> ok, Consumer<String> error) {
+        if (obsolete()) return;
+        if (readDeadline != null) throw new IllegalStateException("Preview already pending");
+        readDeadline = new javax.swing.Timer(budgetMs, e -> {
+            if (!finishRead()) return;
+            cancel();
+            error.accept("读取超时，请重试或打开原件");
+        });
+        readDeadline.setRepeats(false);
+        readDeadline.start();
         run(() -> {
             changed(true);
             cachedPages();
             return document();
-        }, ok, error);
+        }, page -> {
+            if (finishRead()) ok.accept(page);
+        }, note -> {
+            if (finishRead()) error.accept(note);
+        });
+    }
+
+    private synchronized boolean finishRead() {
+        if (readDeadline == null) return false;
+        readDeadline.stop();
+        readDeadline = null;
+        return !obsolete();
+    }
+
+    /** Scoped to the current displayed raster. Never saved to disk or shared with the index. */
+    private static final class PageWords {
+        final java.lang.ref.WeakReference<BufferedImage> image;
+        final int page;
+        final VisualPage.Lines lines;
+        PageWords(BufferedImage image, int page, VisualPage.Lines lines) {
+            this.image = new java.lang.ref.WeakReference<>(image);
+            this.page = page;
+            this.lines = lines;
+        }
+    }
+
+    private static final class Located {
+        final PageWords words;
+        final List<VisualPage.Spot> spots;
+        Located(PageWords words, String query) {
+            this.words = words;
+            this.spots = ViewOcr.find(words.lines, words.page, query);
+        }
+    }
+
+    // One deadline for queueing, process startup, pipe I/O and recognition.
+    // It is independent of the worker and child reaper. Each retry has its
+    // own child, so a late callback cannot cancel a later request.
+    private final class BoxAttempt {
+        final PreviewPipe worker;
+        final javax.swing.Timer deadline;
+
+        BoxAttempt(String query, int budgetMs, Consumer<String> error) {
+            worker = new PreviewPipe(hit, query, wanted, false);
+            worker.size = size;
+            worker.modified = modified;
+            deadline = new javax.swing.Timer(budgetMs, e -> {
+                if (!claim()) return;
+                worker.cancel();
+                error.accept("定位超时，已保留原页，点击词框重试");
+            });
+            deadline.setRepeats(false);
+        }
+
+        boolean claim() {
+            deadline.stop();
+            synchronized (PreviewPipe.this) {
+                if (box != this) return false;
+                box = null;
+                return !obsolete();
+            }
+        }
+    }
+
+    synchronized void forgetWords() {
+        cancelBoxes();
+        words = null;
+    }
+
+    synchronized void cancelBoxes() {
+        BoxAttempt current = box;
+        box = null;
+        if (current != null) {
+            current.deadline.stop();
+            current.worker.cancel();
+        }
     }
 
     void boxes(BufferedImage image, int page, Consumer<List<VisualPage.Spot>> ok, Consumer<String> error) {
-        run(() -> {
-            changed(false);
+        boxes(image, page, term, BOX_BUDGET, ok, error);
+    }
+
+    synchronized void boxes(BufferedImage image, int page, String query, int budgetMs,
+                            Consumer<List<VisualPage.Spot>> ok, Consumer<String> error) {
+        cancelBoxes();
+        if (obsolete()) return;
+        BoxAttempt attempt = new BoxAttempt(query, budgetMs, error);
+        box = attempt;
+        PreviewPipe worker = attempt.worker;
+        attempt.deadline.start();
+        worker.run(() -> {
+            worker.changed(false);
             if (!conf.ocr || !conf.language.matches("[a-zA-Z0-9-]{2,40}")) throw new IOException("请先启用文字识别");
-            if (session != null) session.retire();
-            List<VisualPage.Spot> boxes = ViewOcr.locate(this, image, page);
-            changed(false);
-            return boxes;
-        }, ok, error);
+            PageWords map = words;
+            if (map == null || map.page != page || map.image.get() != image) {
+                if (session != null) session.releaseBeforeOcr();
+                map = new PageWords(image, page, ViewOcr.scan(worker, image));
+            }
+            worker.changed(false);
+            return new Located(map, query);
+        }, found -> {
+            if (!attempt.claim()) return;
+            words = found.words;
+            ok.accept(found.spots);
+        }, message -> {
+            if (attempt.claim()) error.accept(message);
+        });
     }
 
     Process start(ProcessBuilder builder, int seconds) throws IOException {
@@ -233,7 +385,9 @@ final class PreviewPipe {
         Path catalog = base.toPath().resolve(".pdfbox.cache");
         File fonts = Files.exists(catalog, LinkOption.NOFOLLOW_LINKS) &&
                 !Files.isRegularFile(catalog, LinkOption.NOFOLLOW_LINKS) ? temp : base;
-        ProcessBuilder command = new ProcessBuilder(java, "-Xms16m", "-Xmx192m", "-XX:+UseSerialGC",
+        boolean light = compact();
+        ProcessBuilder command = new ProcessBuilder(java, light ? "-Xms8m" : "-Xms16m", light ? "-Xmx144m" : "-Xmx192m",
+                "-Ddesk.preview.compact=" + light, "-XX:+UseSerialGC",
                 "-XX:TieredStopAtLevel=1", "-Djava.awt.headless=true", "-Djava.io.tmpdir=" + temp,
                 "-Duser.home=" + temp, "-Dpdfbox.fontcache=" + fonts, "-cp", classpath(), "DocumentRenderer");
         if (session != null) command.command().add("--session");

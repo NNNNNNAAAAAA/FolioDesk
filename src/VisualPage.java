@@ -65,8 +65,13 @@ final class VisualPage {
     static float scale(float width, float height, float max) throws IOException {
         if (!(width > 0 && height > 0) || !Float.isFinite(width) || !Float.isFinite(height))
             throw new IOException("原件尺寸无效");
-        double s = Math.min(max, Math.min(2300.0 / Math.max(width, height),
-                Math.sqrt((MAX_PIXELS - 6000.0) / ((double)width * height))));
+        // Only the isolated reader sets this flag. Keep the same coordinate
+        // transform for PDF text boxes and the image they are drawn over.
+        boolean light = Boolean.getBoolean("desk.preview.compact");
+        double edge = light ? 1800 : 2300;
+        double pixels = light ? 1_900_000.0 : MAX_PIXELS;
+        double s = Math.min(max, Math.min(edge / Math.max(width, height),
+                Math.sqrt((pixels - 6000.0) / ((double)width * height))));
         if (s * width < 1 || s * height < 1) throw new IOException("原件长宽比例超出预览范围");
         return (float)s;
     }

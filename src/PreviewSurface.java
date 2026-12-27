@@ -81,7 +81,10 @@ final class PreviewSurface extends DeskUI {
             @Override public void mouseClicked(MouseEvent e) { showPlaces(); }
         });
         footer.add(note);
-        footer.add(ocr = PreviewCenter.small("词框", 45, "用本机 OCR 定位当前页，不写入缓存", this::boxes), "East");
+        footer.add(ocr = PreviewCenter.small("词框", 45, "重新识别本页并定位，不写入索引", () -> {
+            if (task != null && !loading && !locating) task.forgetWords();
+            boxes();
+        }), "East");
         ocr.setVisible(cfg.ocr && (hit.kind == 1 || DocumentRenderer.picture(hit.ext)));
         panel.add(footer, "South");
         panel.setMinimumSize(new Dimension(0, 0));
@@ -152,7 +155,8 @@ final class PreviewSurface extends DeskUI {
             }
             arrange(occurrence);
             if (!term.isEmpty() && ocr.isVisible() && (request.cached.containsKey(result.page)
-                    || DocumentRenderer.picture(hit.ext))) boxes();
+                    || DocumentRenderer.picture(hit.ext))
+                    && places.stream().noneMatch(p -> p.page == value.page && !p.ocr)) boxes();
         }, failure -> {
             if (!live(request)) return;
             loading = false;
@@ -198,7 +202,9 @@ final class PreviewSurface extends DeskUI {
         owner.counter.setText(count);
     }
 
-    private void boxes() {
+    private void boxes() { boxes(0); }
+
+    private void boxes(int occurrence) {
         if (loading || locating || closed || result == null || !ocr.isVisible()) return;
         if (term.isEmpty()) { owner.requestFind(); message("请先输入查找词"); return; }
         PreviewPipe request = task;
@@ -206,7 +212,7 @@ final class PreviewSurface extends DeskUI {
         locating = true;
         ocr.setEnabled(false);
         message("正在定位本页文字…");
-        request.boxes(page.image, page.page, found -> {
+        request.boxes(page.image, page.page, term, PreviewPipe.BOX_BUDGET, found -> {
             if (!live(request) || page != result) return;
             locating = false;
             ocr.setEnabled(true);
@@ -214,7 +220,7 @@ final class PreviewSurface extends DeskUI {
             if (!found.isEmpty() && !typed) {
                 places.removeIf(point -> point.page == page.page && point.ocr);
                 places.addAll(found);
-                arrange(0);
+                arrange(occurrence);
             } else if (typed) {
                 updateNote();
                 message("本页使用文字层定位");
@@ -233,6 +239,17 @@ final class PreviewSurface extends DeskUI {
     void search(String text, int by) {
         if (term.equals(text) && result != null) { step(by); return; }
         term = text;
+        if (!loading && result != null && DocumentRenderer.picture(hit.ext) && ocr.isVisible()) {
+            // Search the current page again without decoding the image or
+            // starting another OCR process for a different keyword.
+            task.cancelBoxes();
+            locating = false;
+            ocr.setEnabled(true);
+            places.clear();
+            arrange(0);
+            if (!term.isEmpty()) boxes(by < 0 ? -1 : 0);
+            return;
+        }
         load(0, true, by < 0 ? -1 : 0);
     }
 
