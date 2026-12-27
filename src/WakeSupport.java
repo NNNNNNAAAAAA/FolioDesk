@@ -59,7 +59,18 @@ final class WakeSupport {
         pendingFocus.start();
     }
 
+    static void stopFocus() {
+        if (pendingFocus != null) pendingFocus.stop();
+        pendingFocus = null;
+    }
+
+    private static void wake() {
+        if (DeskLibrary.cfg.quickWindow && !DeskUI.settings && !DeskUI.busy) QuickSearch.show();
+        else showSearch();
+    }
+
     static void showSearch() {
+        QuickSearch.hide();
         JFrame frame = DeskUI.frame;
         if (!frame.isVisible()) frame.setVisible(true);
         if ((frame.getExtendedState() & Frame.ICONIFIED) != 0)
@@ -132,7 +143,7 @@ final class WakeSupport {
             if (next.wakeEnabled) {
                 if (old != null && old.active() && old.modifiers == next.wakeMods && old.key.equals(next.wakeKey))
                     candidate = old;
-                else candidate = new WindowsHotkey(next.wakeMods, next.wakeKey, WakeSupport::showSearch);
+                else candidate = new WindowsHotkey(next.wakeMods, next.wakeKey, WakeSupport::wake);
             }
             if (next.closeToTray) ensureTray();
             if (save) next.save();

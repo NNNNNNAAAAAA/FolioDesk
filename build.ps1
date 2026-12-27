@@ -22,11 +22,15 @@ $javac = if ($JdkHome) { Join-Path $JdkHome 'bin\javac.exe' } else { (Get-Comman
 $src = Join-Path $PSScriptRoot 'src'
 [void][IO.Directory]::CreateDirectory($out)
 $tests = @('Smoke')
-if ($TestAll) { $tests += @('FragmentSmoke', 'IndexSmoke', 'WorkflowSmoke', 'OcrSmoke', 'SearchSmoke', 'IndexSmoke13', 'WorkspaceSmoke') }
+if ($TestAll) {
+    $tests += @('FragmentSmoke', 'IndexSmoke', 'WorkflowSmoke', 'OcrSmoke', 'SearchSmoke', 'IndexSmoke13', 'WorkspaceSmoke',
+        'IndexSmoke16', 'SearchSmoke16', 'PreviewSmoke', 'DeskSmoke16')
+}
 elseif ($TestOcr) { $tests += 'OcrSmoke' }
 $files = @(Get-ChildItem -LiteralPath $src -Filter '*.java' -File | ForEach-Object { $_.FullName })
 if ($Test -or $TestOcr -or $TestAll) {
     foreach ($case in $tests) { $files += Join-Path $PSScriptRoot "test\$case.java" }
+    if ($TestAll) { $files += Join-Path $PSScriptRoot 'test\SearchStress16.java' }
 }
 & $javac -encoding UTF-8 -proc:none -cp "$lib\*" -d $out @files
 if ($LASTEXITCODE -ne 0) { throw 'Compilation failed.' }
@@ -39,7 +43,7 @@ if ($Test -or $TestOcr -or $TestAll) {
         $scratch = Join-Path $PSScriptRoot ('build\checks-' + [guid]::NewGuid().ToString('N'))
         [void][IO.Directory]::CreateDirectory($scratch)
         foreach ($case in $tests) {
-            & $java '-Xmx768m' '-Xss2m' '-Djava.library.path=lib' "-Djava.io.tmpdir=$scratch" -cp "$out;lib/*;lang" $case $mode
+            & $java '-Xmx768m' '-Xss2m' '-Dfile.encoding=UTF-8' '-Djava.library.path=lib' "-Duser.home=$scratch" "-Djava.io.tmpdir=$scratch" -cp "$out;lib/*;lang" $case $mode
             if ($LASTEXITCODE -ne 0) { throw "$case failed." }
             Write-Host "Passed $case"
         }

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: EPL-1.0
-param([string]$Source,[string]$Language)
+param([string]$Source,[string]$Language,[switch]$Boxes)
 $ErrorActionPreference='Stop'
-if (!$Source) {
+if (!$Source -and !$Boxes) {
  [Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
  $Source=[Console]::ReadLine()
 }
-if (!$Source) { throw 'No input image' }
+if (!$Source -and !$Boxes) { throw 'No input image' }
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null=[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]
@@ -35,11 +35,11 @@ function Invoke-FolioOcrPass($decoder,[double]$scale){
  } finally { $bitmap.Dispose() }
 }
 
-# Normalize all word rectangles to coordinates of the original page. Never
-# send word boxes or alternative readings to the caller or to the OCR cache.
+# Normalize rectangles to the original page. Only the explicit preview mode
+# returns word boxes. Existing search caches contain text only.
 function Get-FolioOcrLines($result,[double]$scale){
  $lines=@($result.Lines)
- if ($lines.Count -gt 128 -or [Math]::Abs([double]$result.Angle) -gt 10) { return }
+ if ($lines.Count -gt 128 -or [Math]::Abs([double]$result.Angle) -gt 15) { return }
  # Windows reports each pass in its own deskewed frame. Map the centres
  # back around the image centre before comparing rows at different scales.
  $angle=[double]$result.Angle*[Math]::PI/180
@@ -64,7 +64,7 @@ function Get-FolioOcrLines($result,[double]$scale){
   $top=($result.H-$h)/2+$sin*$dx+$cos*$dy
   $right=$left+$w; $bottom=$top+$h
   [pscustomobject]@{
-   Raw=$line.Text
+   Raw=$line.Text; Words=$words; Frame=$result
    Key=($line.Text -replace '[ \t]+','')
    Left=$left/$scale; Right=$right/$scale; Top=$top/$scale; Bottom=$bottom/$scale
    Height=$h/$scale; Width=$w/$scale
@@ -88,16 +88,21 @@ function Get-FolioOcrCandidates($baseRows,$otherRows){
   if ($line.Key -notmatch '^[\u3400-\u4dbf\u4e00-\u9fff]{3,64}$') { continue }
   $aspect=$line.Width/($line.Key.Length*$line.Height)
   if ($aspect -lt 0.6 -or $aspect -gt 1.65) { continue }
-  $match=-1; $insert=$baseRows.Count; $blocked=$false
+  $match=-1; $insert=$baseRows.Count; $above=-1; $blocked=$false; $side=$false
   for ($i=0; $i -lt $baseRows.Count; $i++) {
    $row=$baseRows[$i]
+   # Do not let the next column reset the vertical order of the current one.
+   $horizontal=[Math]::Min($line.Right,$row.Right)-[Math]::Max($line.Left,$row.Left)
+   if ($horizontal -lt -1.5*[Math]::Max($row.Height,$line.Height)) { $side=$true; continue }
    $overlap=[Math]::Min($line.Bottom,$row.Bottom)-[Math]::Max($line.Top,$row.Top)
    if ($overlap -le 0) {
     if ($row.Top -ge $line.Bottom -and $insert -eq $baseRows.Count) { $insert=$i }
-    if ($row.Bottom -le $line.Top -and $insert -ne $baseRows.Count) { $blocked=$true; break }
+    if ($row.Bottom -le $line.Top) {
+     if ($insert -ne $baseRows.Count) { $blocked=$true; break }
+     $above=$i
+    }
     continue
    }
-   $horizontal=[Math]::Min($line.Right,$row.Right)-[Math]::Max($line.Left,$row.Left)
    if ($match -ge 0 -or $overlap -lt 0.55*[Math]::Max($row.Height,$line.Height) -or
        $horizontal -lt 0.75*$row.Width -or !(Test-FolioOcrExtension $row.Key $line.Key)) {
     $blocked=$true; break
@@ -106,6 +111,17 @@ function Get-FolioOcrCandidates($baseRows,$otherRows){
   }
   if ($blocked) { continue }
   if ($match -lt 0) {
+   # Only fill an interior gap between consecutive, horizontally aligned
+   # neighbours. Keep ambiguous row-major or overlapping columns unchanged.
+   if ($side) {
+    if ($above -lt 0 -or $insert -ne ($above+1) -or $insert -ge $baseRows.Count) { continue }
+    foreach ($index in @($above,$insert)) {
+     $near=$baseRows[$index]
+     $x=[Math]::Min($line.Right,$near.Right)-[Math]::Max($line.Left,$near.Left)
+     if ($x -lt 0.65*[Math]::Min($line.Width,$near.Width)) { $blocked=$true; break }
+    }
+    if ($blocked) { continue }
+   }
    # Word boxes may shift when the OCR engine estimates a different skew.
    # A missing line needs both an increased line count and a stable neighbour.
    if ($otherRows.Count -le $baseRows.Count -or $baseRows.Key -ccontains $line.Key) { continue }
@@ -125,7 +141,7 @@ function Get-FolioOcrCandidates($baseRows,$otherRows){
    if (!$anchored) { continue }
   }
   if ($match -ge 0) { $insert=-1 }
-  [pscustomobject]@{Line=$line; Replace=$match; Insert=$insert}
+  [pscustomobject]@{Line=$line; Replace=$match; Insert=$insert; Columns=$side}
  }
 }
 
@@ -145,6 +161,10 @@ function Get-FolioOcrRepairs($decoder,$first,[double]$scale,[double]$limit,$time
  } elseif ($median -gt 56) {
   $secondScale=$scale*0.65
   $thirdScale=$scale*0.45
+ } elseif ([Math]::Abs([double]$first.Angle) -gt 2.5 -or $heights[0] -lt ($median*0.70)) {
+  # Tilt or mixed-size type can hide the first character even at ordinary sizes.
+  $secondScale=$scale*0.86
+  $thirdScale=if ($limit -gt $scale*1.14) { [Math]::Min($scale*1.20,$limit) } else { $scale*0.72 }
  } else { return }
  if ($timer.ElapsedMilliseconds -gt 2500) { return }
  $second=Invoke-FolioOcrPass $decoder $secondScale
@@ -152,6 +172,11 @@ function Get-FolioOcrRepairs($decoder,$first,[double]$scale,[double]$limit,$time
  if (!$more.Count -or $more.Count -ne @($second.Lines).Count) { return }
  $candidates=@(Get-FolioOcrCandidates $rows $more)
  if (!$candidates.Count -or $timer.ElapsedMilliseconds -gt 4500) { return }
+ # A stronger enlargement can merge two neighbouring columns. When an
+ # interior gap was recovered, confirm it with an intermediate enlargement.
+ if ($secondScale -gt $scale*1.25 -and @($candidates | Where-Object { $_.Columns -and $_.Insert -ge 0 }).Count) {
+  $thirdScale=$scale+0.75*($secondScale-$scale)
+ }
  $third=Invoke-FolioOcrPass $decoder $thirdScale
  $check=@(Get-FolioOcrLines $third $thirdScale)
  if (!$check.Count -or $check.Count -ne @($third.Lines).Count) { return }
@@ -170,6 +195,53 @@ function Get-FolioOcrRepairs($decoder,$first,[double]$scale,[double]$limit,$time
  }
 }
 
+# An empty first pass can hide an entire small label. Accept only independent
+# readings with identical text, order, locations and plausible line geometry.
+function Get-FolioBlankRetry($decoder,[double]$scale,[double]$limit,$timer) {
+ if ($timer.ElapsedMilliseconds -gt 1800) { return }
+ $up=$limit/$scale
+ if ($up -ge 1.30) {
+  $b=$scale*[Math]::Min(1.30,1+($up-1)*0.55)
+  $c=$scale*[Math]::Min(1.70,$up)
+ } else { $b=$scale*0.75; $c=$scale*0.60 }
+ $second=Invoke-FolioOcrPass $decoder $b
+ $rows=@(Get-FolioOcrLines $second $b)
+ if (!$rows.Count -or $rows.Count -gt 8 -or $rows.Count -ne @($second.Lines).Count -or $timer.ElapsedMilliseconds -gt 4000) { return }
+ $third=Invoke-FolioOcrPass $decoder $c
+ $check=@(Get-FolioOcrLines $third $c)
+ if ($check.Count -ne $rows.Count -or $check.Count -ne @($third.Lines).Count) { return }
+ for ($i=0; $i -lt $rows.Count; $i++) {
+  $one=$rows[$i]; $two=$check[$i]
+  if ($one.Key -cne $two.Key -or $one.Key -notmatch '^[\u3400-\u4dbf\u4e00-\u9fff]{3,48}$') { return }
+  if ($i -gt 0 -and $rows[$i-1].Bottom -gt $one.Top) { return }
+  $ratio=$one.Width/($one.Key.Length*$one.Height)
+  $x=[Math]::Min($one.Right,$two.Right)-[Math]::Max($one.Left,$two.Left)
+  $y=[Math]::Min($one.Bottom,$two.Bottom)-[Math]::Max($one.Top,$two.Top)
+  if ($ratio -lt 0.6 -or $ratio -gt 1.65 -or $x -lt 0.78*[Math]::Max($one.Width,$two.Width) -or
+      $y -lt 0.55*[Math]::Max($one.Height,$two.Height)) { return }
+ }
+ $second
+}
+
+# Coordinates are relative to the actual raster provided by the preview.
+# Undo the OCR engine's text angle and cover the rotated word's four corners.
+function Write-FolioWordBoxes($words,$frame,[int]$index) {
+ $angle=[double]$frame.Angle*[Math]::PI/180
+ $cos=[Math]::Cos($angle); $sin=[Math]::Sin($angle)
+ foreach ($word in $words) {
+  if (!$word.Text) { continue }
+  $box=$word.BoundingRect
+  $dx=$box.X+0.5*($box.Width-$frame.W); $dy=$box.Y+0.5*($box.Height-$frame.H)
+  $cx=$frame.W/2+$cos*$dx-$sin*$dy; $cy=$frame.H/2+$sin*$dx+$cos*$dy
+  $halfW=0.5*([Math]::Abs($cos)*$box.Width+[Math]::Abs($sin)*$box.Height)
+  $halfH=0.5*([Math]::Abs($sin)*$box.Width+[Math]::Abs($cos)*$box.Height)
+  $x0=[int](100000*($cx-$halfW)/$frame.W); $x1=[int](100000*($cx+$halfW)/$frame.W)
+  $y0=[int](100000*($cy-$halfH)/$frame.H); $y1=[int](100000*($cy+$halfH)/$frame.H)
+  $encoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$word.Text))
+  [Console]::WriteLine("$index $x0 $y0 $x1 $y1 $encoded")
+ }
+}
+
 function Read-LocalImage($stream){
  $decoder=Wait-WinOperation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
  if (!$decoder.PixelWidth -or !$decoder.PixelHeight -or [long]$decoder.PixelWidth * $decoder.PixelHeight -gt 80000000) { exit 22 }
@@ -179,9 +251,16 @@ function Read-LocalImage($stream){
  $scale=[Math]::Min(1.0,$limit)
  $timer=[Diagnostics.Stopwatch]::StartNew()
  $first=Invoke-FolioOcrPass $decoder $scale
+ if ($Language -like 'zh-*' -and @($first.Lines).Count -eq 0) {
+  try {
+   $retry=Get-FolioBlankRetry $decoder $scale $limit $timer
+   if ($retry) { $first=$retry }
+  } catch { }
+ }
  $original=@(foreach($line in $first.Lines){$line.Text})
+ $layout=@(foreach ($line in $first.Lines) { [pscustomobject]@{Raw=$line.Text; Words=@($line.Words); Frame=$first} })
  $outputLines=$original
- if ($Language -like 'zh-*' -and $original.Count -gt 0) {
+ if ($Language -like 'zh-*' -and $original.Count -gt 0 -and !$retry) {
   try {
    $repairs=@(Get-FolioOcrRepairs $decoder $first $scale $limit $timer)
    if ($repairs.Count) {
@@ -189,25 +268,53 @@ function Read-LocalImage($stream){
     foreach ($fix in $repairs) {
      if ($fix.Replace -ge 0) {
       if ($replace.ContainsKey($fix.Replace)) { throw 'Ambiguous line' }
-      $replace[$fix.Replace]=$fix.Line.Raw
+      $replace[$fix.Replace]=$fix.Line
      } else {
       if ($insert.ContainsKey($fix.Insert)) { throw 'Ambiguous insertion' }
-      $insert[$fix.Insert]=$fix.Line.Raw
+      $insert[$fix.Insert]=$fix.Line
      }
     }
-    $outputLines=@(for ($i=0; $i -le $original.Count; $i++) {
+    $updated=@(for ($i=0; $i -le $original.Count; $i++) {
      if ($insert.ContainsKey($i)) { $insert[$i] }
      if ($i -lt $original.Count) {
-      if ($replace.ContainsKey($i)) { $replace[$i] } else { $original[$i] }
+      if ($replace.ContainsKey($i)) { $replace[$i] } else { $layout[$i] }
      }
     })
+    $outputLines=@(foreach ($line in $updated){$line.Raw})
+    $layout=$updated
    }
   } catch {
    # Optional passes must never replace good primary text with an error.
    $outputLines=$original
   }
  }
+ if ($Boxes) {
+  $count=0
+  for ($i=0; $i -lt $layout.Count; $i++) {
+   $count+=$layout[$i].Words.Count
+   if ($count -gt 5000) { exit 23 }
+   Write-FolioWordBoxes $layout[$i].Words $layout[$i].Frame $i
+  }
+  return
+ }
  foreach ($text in $outputLines) { [Console]::WriteLine($text) }
+}
+if ($Boxes) {
+ # Keep the selected page in memory. Paths, recognized content and word
+ # coordinates are not written to a file or passed as command-line arguments.
+ $memory=New-Object System.IO.MemoryStream
+ try {
+  $inputStream=[Console]::OpenStandardInput()
+  $buffer=New-Object byte[] 32768
+  while (($n=$inputStream.Read($buffer,0,$buffer.Length)) -gt 0) {
+   if ($memory.Length+$n -gt 16MB) { exit 22 }
+   $memory.Write($buffer,0,$n)
+  }
+  $memory.Position=0
+  $stream=[System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($memory)
+  try { Read-LocalImage $stream } finally { $stream.Dispose() }
+ } finally { $memory.Dispose() }
+ exit 0
 }
 $file=Wait-WinOperation ([Windows.Storage.StorageFile]::GetFileFromPathAsync($Source)) ([Windows.Storage.StorageFile])
 $stream=Wait-WinOperation ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])

@@ -5,12 +5,13 @@ FolioDesk is an independently developed front end for the open-source DocFetcher
 | Component used at runtime | Role and origin | License information |
 | --- | --- | --- |
 | DocFetcher 1.1.27, Windows x64 portable | Search and indexing engine. [Official downloads](https://docfetcher.sourceforge.io/download/) · [Upstream source](https://sourceforge.net/p/docfetcher/code/ci/master/tree/) | [DocFetcher EPL licensing guidance](https://sourceforge.net/p/docfetcher/wiki/License/) |
-| Apache Lucene 6.6.3 | Candidate lookup, index statistics, file-level updates and integrity checks using Lucene Core supplied with DocFetcher | [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) |
-| Apache PDFBox 2.0.35 | Rendering PDF pages for OCR, locating text and producing synthetic test fixtures | [Project and license](https://pdfbox.apache.org/) · Apache License 2.0 |
-| Apache POI 3.17 | Test fixtures for Office documents, supplied by the DocFetcher distribution | [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). See `poi/LICENSE` and the JARs' `META-INF/NOTICE`. |
+| Apache Lucene 6.6.3 | Candidate lookup, index statistics, file-level updates, stored field compression and integrity checks using Lucene Core supplied with DocFetcher | [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) |
+| Apache PDFBox 2.0.35 | Rendering PDF pages for preview and OCR, locating text and producing synthetic test fixtures | [Project and license](https://pdfbox.apache.org/) · Apache License 2.0 |
+| Apache POI 3.17 | Local previews of spreadsheets and word processing documents, plus synthetic test fixtures. The DocFetcher distribution supplies the libraries | [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). See `poi/LICENSE` and the JARs' `META-INF/NOTICE`. |
 | PDF-XChange Editor | Optional local viewer launched through [documented command-line arguments](https://help.pdf-xchange.com/pdfxe10/command-line-options_ed.html) | Separately installed proprietary software. No viewer code, installer or SDK is included. |
 | Ansj 5.1.2 and Lucene integration | Optional Chinese tokenization through DocFetcher | See the upstream distribution's `misc/licenses.zip`, including `ansj/LICENSE.txt` (Apache License 2.0), and the applicable notices in each artifact. |
-| Java Native Access (JNA) 3.2.7 | Windows hotkey registration and window activation via the existing DocFetcher runtime | See `jna/LICENSE` in the upstream `misc/licenses.zip` and the notices in the JAR. |
+| nlp-lang 1.7.7 | Pinyin lookup using the existing `/pinyin.txt` resource inside the engine's `nlp-lang-1.7.7.jar` at runtime | [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). The upstream JAR contains its license and notice files. The dictionary is not copied into this repository or ZIP. |
+| Java Native Access (JNA) 3.2.7 | Windows hotkeys, window activation and read-only NTFS change-journal queries via the existing DocFetcher runtime | See `jna/LICENSE` in the upstream `misc/licenses.zip` and the notices in the JAR. |
 | Java runtime supplied with DocFetcher | Launches the desktop application | See the runtime's `legal` directory for module-specific terms and notices. |
 | Windows OCR, Windows PowerShell and system fonts | Optional system services and local display | Supplied separately by Microsoft under the applicable Windows terms. No language packs or fonts are included. |
 
@@ -20,6 +21,6 @@ The launcher retrieves the publisher's original archive directly on the end user
 
 FolioDesk source matching the executable is provided in the ZIP under `source/` and in the [public repository](https://github.com/NNNNNNAAAAAA/FolioDesk) at the release tag. The application is provided under the accompanying EPL-1.0, including its warranty disclaimer and limitation of liability. This project makes no warranties on behalf of upstream contributors. The Windows .NET Framework is a system prerequisite.
 
-This table identifies the principal integrations, not every transitive dependency of the portable engine. If you distribute a combined binary package, review each included artifact, its notices, source code availability obligations and applicable redistribution terms. Keep the upstream license files intact. DocFetcher Pro and proprietary editions are outside the scope of this project.
+This table identifies the principal integrations. The portable engine also has transitive dependencies. If you distribute a combined binary package, review each included artifact, its notices, source code availability obligations and applicable redistribution terms. Keep the upstream license files intact. DocFetcher Pro and proprietary editions are outside the scope of this project.
 
 The repository license text is from [SPDX EPL-1.0](https://spdx.org/licenses/EPL-1.0.html).

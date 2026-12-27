@@ -8,11 +8,18 @@ public final class PortableProbe {
                 "IdleMemory", "IndexDelta", "IndexDuplicates", "IndexMaintenance", "IndexThrottle",
                 "LibraryTools", "MatchLocations", "OcrFailure", "OcrPages", "OcrText", "OcrView",
                 "QueryFilters", "QueryPanel", "QueryShelf", "SearchMatch", "SearchQuery", "SearchRegex",
+                "DeskTabs", "DeskActions", "QuickSearch", "ResultFiles", "ResourcePanel", "FilterPresets", "FolderRequests",
+                "IndexTextCache", "IndexJournal", "IndexResources", "IndexFailures", "IndexCompression",
+                "SearchReport", "SearchRank", "SearchPinyin", "SearchFuzzy", "SearchGroups",
+                "PreviewCenter", "PreviewSurface", "PreviewPipe", "VisualPage", "DocumentRenderer",
+                "RichOffice", "RichWorkbook", "RichDocument", "ViewOcr",
                 "WindowsHotkey", "WakeSupport", "org.apache.lucene.index.IndexWriter",
                 "org.apache.lucene.index.DirectoryReader", "com.sun.jna.Function", "net.sourceforge.docfetcher.model.IndexRegistry",
                 "org.apache.pdfbox.pdmodel.PDDocument", "org.ansj.lucene6.AnsjAnalyzer" }) {
             Class.forName(type, false, PortableProbe.class.getClassLoader());
         }
+        if (PortableProbe.class.getResource("/pinyin.txt") == null)
+            throw new IllegalStateException("Missing pinyin dictionary");
         if (!new java.io.File(DeskStart.classes(), "DeskOCR.ps1").isFile())
             throw new IllegalStateException("Missing Windows OCR script");
         if (!PortableUpdates.available() || PortableUpdates.version().isEmpty())

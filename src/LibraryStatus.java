@@ -39,6 +39,8 @@ final class LibraryStatus {
 
     static boolean record(String outcome, int roots, int files, int fallback, int warnings,
                           int ocrCount, int ocrFailed, long elapsed) {
+        // Release an unfinished USN directory map after an interrupted index or coverage pass.
+        IndexJournal.abort();
         try {
             List<String> recent = new ArrayList<>();
             recent.add(String.format(Locale.ROOT,
@@ -50,6 +52,7 @@ final class LibraryStatus {
                 if (line.length() <= 300) recent.add(line);
             }
             replace(file("activity.log"), recent);
+            IndexResources.record(elapsed, files);
             Files.deleteIfExists(file("refresh.pending"));
             return true;
         } catch (IOException e) { return false; }

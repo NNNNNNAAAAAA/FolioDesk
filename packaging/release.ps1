@@ -56,6 +56,8 @@ $readme = [IO.File]::ReadAllText((Join-Path $root 'README.md')).Replace('(docs/s
 foreach ($path in @('build.ps1','README.md','docs\search.png','THIRD_PARTY.md','LICENSE','src\DeskOCR.ps1','test\Smoke.java',
     'test\IndexSmoke.java', 'test\FragmentSmoke.java', 'test\WorkflowSmoke.java',
     'test\OcrSmoke.java', 'test\SearchSmoke.java', 'test\IndexSmoke13.java', 'test\WorkspaceSmoke.java',
+    'test\DeskSmoke16.java', 'test\IndexSmoke16.java', 'test\SearchSmoke16.java', 'test\PreviewSmoke.java',
+    'test\SearchStress16.java',
     'test\Acceptance.java', 'test\AcceptanceCorpus.java', 'test\acceptance.ps1',
     'packaging\Portable.cs','packaging\VERSION','packaging\START.txt','packaging\release.ps1','packaging\RELEASE.md')) {
     Copy-Item -LiteralPath (Join-Path $root $path) -Destination (Join-Path $source $path)
@@ -66,6 +68,15 @@ $unexpected = Get-ChildItem $bundle -File -Recurse | Where-Object {
     ($_.Extension -eq '.exe' -and $_.FullName -ne $exe)
 }
 if ($unexpected) { throw 'Unexpected runtime, personal data or binary' }
+# Keep a complete canonical file inventory to protect modified or augmented versions during cleanup.
+$inventory = [Collections.Generic.SortedDictionary[string,string]]::new([StringComparer]::Ordinal)
+foreach ($file in (Get-ChildItem -LiteralPath $bundle -File -Recurse -Force)) {
+    $rel = $file.FullName.Substring($bundle.Length + 1).Replace('\', '/')
+    $inventory.Add($rel, (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant())
+}
+$manifest = [Text.StringBuilder]::new()
+foreach ($item in $inventory.GetEnumerator()) { [void]$manifest.Append($item.Value + '  ' + $item.Key + [char]10) }
+[IO.File]::WriteAllText((Join-Path $bundle 'MANIFEST.sha256'), $manifest.ToString(), [Text.UTF8Encoding]::new($false))
 $zip = Join-Path $dist ("FolioDesk-" + $version + "-windows-x64.zip")
 if (Test-Path -LiteralPath $zip) { throw 'An archive for this version already exists in dist' }
 [IO.Compression.ZipFile]::CreateFromDirectory($bundle, $zip, [IO.Compression.CompressionLevel]::Optimal, $true)

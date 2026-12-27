@@ -34,7 +34,16 @@ public class DeskStart extends EngineBridge {
         String wakeKey = "F";
         boolean ocr = false;
         boolean phrase = true;
-        static final int PHRASE = 0, FRAGMENT = 1, ADVANCED = 2, AUTO = 3, REGEX = 4, TERMS = 5;
+        static final int PHRASE = 0, FRAGMENT = 1, ADVANCED = 2, AUTO = 3, REGEX = 4, TERMS = 5, PINYIN = 6, FUZZY = 7;
+        boolean useJournal = true;
+        boolean adaptiveIndex = true;
+        boolean compactIndex = true;
+        boolean quickWindow = false;
+        boolean smartSearch = true;
+        boolean instantSearch = false;
+        boolean pruneVersions = true;
+        int cacheMiB = 32;
+        int typingDelay = 450;
         int indexSpeed = 1;
         boolean rememberQueries = false;
         boolean trimIdle = true;
@@ -96,7 +105,16 @@ public class DeskStart extends EngineBridge {
             dark = Boolean.parseBoolean(get("dark", "true"));
             ocr = Boolean.parseBoolean(get("ocr", "false"));
             phrase = Boolean.parseBoolean(get("phrase", "true"));
-            searchMode = val("searchMode", p.isEmpty() ? AUTO : phrase ? PHRASE : ADVANCED, PHRASE, TERMS);
+            searchMode = val("searchMode", p.isEmpty() ? AUTO : phrase ? PHRASE : ADVANCED, PHRASE, FUZZY);
+            useJournal = Boolean.parseBoolean(get("useJournal", "true"));
+            adaptiveIndex = Boolean.parseBoolean(get("adaptiveIndex", "true"));
+            compactIndex = Boolean.parseBoolean(get("compactIndex", "true"));
+            quickWindow = Boolean.parseBoolean(get("quickWindow", "false"));
+            smartSearch = Boolean.parseBoolean(get("smartSearch", "true"));
+            instantSearch = Boolean.parseBoolean(get("instantSearch", "false"));
+            pruneVersions = Boolean.parseBoolean(get("pruneVersions", "true"));
+            cacheMiB = val("cacheMiB", 32, 0, 256);
+            typingDelay = val("typingDelay", 450, 150, 1800);
             indexSpeed = val("indexSpeed", 1, 0, 2);
             rememberQueries = Boolean.parseBoolean(get("rememberQueries", "false"));
             trimIdle = Boolean.parseBoolean(get("trimIdle", "true"));
@@ -176,6 +194,15 @@ public class DeskStart extends EngineBridge {
 
         void save() throws Exception {
             phrase = searchMode != ADVANCED;
+            p.setProperty("useJournal", Boolean.toString(useJournal));
+            p.setProperty("adaptiveIndex", Boolean.toString(adaptiveIndex));
+            p.setProperty("compactIndex", Boolean.toString(compactIndex));
+            p.setProperty("quickWindow", Boolean.toString(quickWindow));
+            p.setProperty("smartSearch", Boolean.toString(smartSearch));
+            p.setProperty("instantSearch", Boolean.toString(instantSearch));
+            p.setProperty("pruneVersions", Boolean.toString(pruneVersions));
+            p.setProperty("cacheMiB", Integer.toString(cacheMiB));
+            p.setProperty("typingDelay", Integer.toString(typingDelay));
             p.setProperty("indexSpeed", Integer.toString(indexSpeed));
             p.setProperty("rememberQueries", Boolean.toString(rememberQueries));
             p.setProperty("trimIdle", Boolean.toString(trimIdle));
@@ -205,16 +232,22 @@ public class DeskStart extends EngineBridge {
     }
 
     static void start(Config c, boolean show) throws Exception {
+        start(c, show, null);
+    }
+
+    private static void start(Config c, boolean show, String folder) throws Exception {
         Files.createDirectories(new File(home, "temp").toPath());
         String exe = new File("jre/bin/javaw.exe").getCanonicalPath();
         ProcessBuilder pb = new ProcessBuilder(exe, "-Xmx" + c.memory + "m", "-XX:SoftRefLRUPolicyMSPerMB=30", "-Xss2m", "-Djava.library.path=lib", "-Djava.io.tmpdir=" + new File(home, "temp").getPath(), "-Ddesk.home=" + home, "-cp", classes().getPath() + ";lib/*;lang", "DeskUI");
         if (show || c.dirs.isEmpty()) pb.command().add("settings");
+        if (folder != null) pb.command().add(folder);
         pb.start();
     }
 
     public static void main(String[] args) {
         try {
-            start(Config.load(), args.length > 0 && args[0].equals("settings"));
+            String arg = args.length == 0 ? "" : args[0];
+            start(Config.load(), arg.equals("settings"), arg.startsWith("--folder=") ? arg : null);
         } catch (Exception e) {
             javax.swing.JOptionPane.showMessageDialog(null, "启动失败  " + e.getMessage());
         }

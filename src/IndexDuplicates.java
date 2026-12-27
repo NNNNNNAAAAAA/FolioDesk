@@ -50,7 +50,7 @@ final class IndexDuplicates extends DeskLibrary {
         }
     }
 
-    private static BasicFileAttributes attributes(File file) throws IOException {
+    static BasicFileAttributes attributes(File file) throws IOException {
         if (!valid(file.getPath())) return null;
         Path path = file.toPath();
         BasicFileAttributes a = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
@@ -91,6 +91,11 @@ final class IndexDuplicates extends DeskLibrary {
         }
         Copy result = new Copy(file, a, Base64.getEncoder().encodeToString(hash.digest()));
         return result.current() ? result : null;
+    }
+
+    String contentKey(File file, long size, MessageDigest hash, byte[] buffer) throws IOException {
+        Copy copy = digest(file, size, hash, buffer);
+        return copy == null ? null : copy.digest;
     }
 
     void scan() throws Exception {

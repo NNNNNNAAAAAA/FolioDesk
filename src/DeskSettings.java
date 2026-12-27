@@ -38,6 +38,8 @@ public class DeskSettings extends DeskUI {
     JComboBox<String> layout;
     JComboBox<String> preview;
     Toggle programUpdates;
+    Toggle quickWindow, smartSearch, instantSearch, compactIndex, adaptiveIndex, useJournal, pruneVersions;
+    JComboBox<String> typingDelay, cacheMiB;
     Toggle theme;
     JComboBox<String> searchChoice;
     Toggle watch;
@@ -473,7 +475,10 @@ public class DeskSettings extends DeskUI {
         body.add(label("蓝色按键已选中。保存时检查占用，冲突时原快捷键继续生效。", 12, false, hint), "South");
         card.add(body);
         put(page, card, 148);
+        opt(page, "快捷键打开快速浮窗", "关闭时唤醒主窗口。窗口内按 Ctrl + Shift + Q 也能打开浮窗。", quickWindow = new Toggle(draft.quickWindow));
         opt(page, "关闭窗口时收起到托盘", "点 × 或按 Esc 后继续运行，可从托盘菜单退出。", closeToTray = new Toggle(draft.closeToTray));
+        if (PortableUpdates.available())
+            opt(page, "资源管理器目录菜单", "仅当前用户，按需启用或移除。只搜索已配置的目录。", new Btn("管理右键菜单", 1, () -> FolderRequests.menu(box)));
         note(page, "部分 Win 组合键由系统保留，可改选其他组合。Ctrl + K 始终用于窗口内搜索。");
         note(page, "完全退出后快捷键失效。不会添加开机启动项。");
         return page;
@@ -484,9 +489,12 @@ public class DeskSettings extends DeskUI {
         if (PortableUpdates.available()) {
             opt(p, "应用自动更新", "每日检查 GitHub 正式版，验证后下次启动生效。", programUpdates = new Toggle(draft.programUpdates));
             opt(p, "FolioDesk   " + PortableUpdates.version(), "软件更新与下方的文件索引更新相互独立。", new Btn("检查应用更新", 1, () -> PortableUpdates.check(false)));
+            opt(p, "自动整理旧版本", "保留当前和上一版。跳过无法核对或已修改的文件夹。", pruneVersions = new Toggle(draft.pruneVersions));
         }
         opt(p, "增量更新频率", "搜索或识别进行中时延后，单次只运行一项任务。", interval = pick(idx(draft.interval, 0, 15, 30, 60, 180, 360, 1440), "仅手动", "每 15 分钟", "每 30 分钟", "每小时", "每 3 小时", "每 6 小时", "每 24 小时"));
         opt(p, "目录变化后更新", "变化稳定 1 分钟后更新，两次至少间隔 10 分钟。", watch = new Toggle(draft.watch));
+        opt(p, "读取 NTFS 变更日志", "自动更新时尝试使用 USN。不可用时正常核对目录。", useJournal = new Toggle(draft.useJournal));
+        opt(p, "系统忙时降速", "索引期间根据系统负载让出处理时间。", adaptiveIndex = new Toggle(draft.adaptiveIndex));
         note(p, "开启监控后，启动时也会检查上次退出期间的变动。定时更新可作为补充。");
         opt(p, "大表格预览上限", "超出后仍可使用默认程序打开。", preview = pick(idx(draft.preview, 1, 3, 5, 10), "1 MiB", "3 MiB", "5 MiB", "10 MiB"));
         note(p, "监控优先核对变动文件。目录改名、离线或事件丢失时重新检查所选目录。");
@@ -538,6 +546,14 @@ public class DeskSettings extends DeskUI {
         details.add(metrics);
         put(p, details, 131);
         note(p, "统计当前生效的存储位置，含两种分词库。切换位置后原库保留。");
+        opt(p, "资源监控", "查看索引增长、缓存复用、系统负载与任务时长。", new Btn("打开面板", 1, () -> {
+            ResourcePanel.show(box);
+            if (box.isDisplayable()) loadUsage();
+        }));
+        opt(p, "压缩索引正文", "只影响后续写入，不会自动重建现有索引。", compactIndex = new Toggle(draft.compactIndex));
+        opt(p, "正文复用缓存", "相同文件可复用提取结果。关闭时保留已有缓存。", cacheMiB = pick(idx(draft.cacheMiB, 0, 8, 16, 32, 64, 128, 256),
+                "关闭", "8 MiB", "16 MiB", "32 MiB", "64 MiB", "128 MiB", "256 MiB"));
+        note(p, "缓存含本机压缩正文，调小上限会淘汰较旧内容，也可在资源监控中清空。");
         opt(p, "Java 堆上限", "不含系统、渲染和独立 OCR 进程的内存。", memory = pick(idx(draft.memory, 768, 1024, 1400, 1792, 2048, 3072), "768 MB", "1,024 MB", "1,400 MB", "1,792 MB", "2,048 MB", "3,072 MB"));
         opt(p, "索引空间保护", "包含所选位置下的分词库、缓存和临时文件。", limit = pick(idx(draft.limit, 256, 512, 1024, 2048, 4096, 8192), "256 MiB", "512 MiB", "1 GiB", "2 GiB", "4 GiB", "8 GiB"));
         opt(p, "磁盘保留空间", "低于此值时请求停止写入，可能短时超出。", reserve = pick(idx(draft.reserve, 2, 5, 10, 12, 20, 30), "2 GiB", "5 GiB", "10 GiB", "12 GiB", "20 GiB", "30 GiB"));
@@ -601,9 +617,14 @@ public class DeskSettings extends DeskUI {
         JPanel p = stack();
         opt(p, "中文分词器", "标准按字切分，Ansj 使用中文词典分词。", analyzer = pick(draft.analyzer == 2 ? 1 : 0, "标准 · 当前推荐", "Ansj 中文分词"));
         opt(p, "默认搜索模式", "也可在主窗口搜索框旁临时切换。", searchChoice = pick(draft.searchMode, MODES));
+        opt(p, "智能补查", "词组命中较少时核验部分原文。按 Ctrl + J 继续。", smartSearch = new Toggle(draft.smartSearch));
+        opt(p, "边输入边搜索", "两个字符起，输入时不记历史。回车执行完整搜索。", instantSearch = new Toggle(draft.instantSearch));
+        opt(p, "输入停顿时间", "同时用于主窗口即时搜索和快速浮窗。", typingDelay = pick(idx(draft.typingDelay, 150, 300, 450, 600, 900, 1200, 1800),
+                "150 ms", "300 ms", "450 ms", "600 ms", "900 ms", "1.2 秒", "1.8 秒"));
         opt(p, "记住最近搜索", "本机保存最近 30 条搜索词与模式，关闭后可在历史中清空。", rememberQueries = new Toggle(draft.rememberQueries));
         note(p, "自动选择优先快速检索。精确片段适合编号中段、标点和跨行中文。");
         note(p, "按 Ctrl + D 收藏搜索词，Ctrl + H 管理列表。收藏与历史只保存在本机。");
+        note(p, "Ctrl + Shift + L 管理筛选方案。拼音和模糊匹配可在搜索框旁选择。");
         note(p, "不同分词器使用独立索引。首次切换后需更新索引，并会额外占用磁盘。");
         note(p, "连续词组与精确片段包含 OCR 和文件名补查。高级语法支持 AND、OR 和通配符。");
         Card reader = new Card(14, paper, edge, 14);
@@ -644,6 +665,9 @@ public class DeskSettings extends DeskUI {
             "清除本机 OCR 缓存", JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE) != JOptionPane.OK_OPTION) return;
         clearOcr.setEnabled(false);
         ++request;
+        DeskTabs.invalidate();
+        DeskActions.reset();
+        PreviewCenter.release();
         ++view;
         continuation = null;
         querying = false;
@@ -675,6 +699,15 @@ public class DeskSettings extends DeskUI {
 
     void collect() throws Exception {
         draft.wakeEnabled = wakeEnabled.isSelected();
+        draft.quickWindow = quickWindow.isSelected();
+        draft.smartSearch = smartSearch.isSelected();
+        draft.instantSearch = instantSearch.isSelected();
+        draft.compactIndex = compactIndex.isSelected();
+        draft.adaptiveIndex = adaptiveIndex.isSelected();
+        draft.useJournal = useJournal.isSelected();
+        if (pruneVersions != null) draft.pruneVersions = pruneVersions.isSelected();
+        draft.cacheMiB = num(cacheMiB, 0, 8, 16, 32, 64, 128, 256);
+        draft.typingDelay = num(typingDelay, 150, 300, 450, 600, 900, 1200, 1800);
         draft.closeToTray = closeToTray.isSelected();
         draft.wakeMods = wakeMods;
         draft.wakeKey = (String) wakeKey.getSelectedItem();
@@ -722,19 +755,29 @@ public class DeskSettings extends DeskUI {
                 System.exit(0);
             }
             box.dispose();
+            boolean trim = draft.cacheMiB != cfg.cacheMiB && draft.cacheMiB > 0;
+            String draftText = input.getText().trim();
+            boolean repeat = !last.isEmpty() && last.equals(draftText);
+            boolean newSearch = draftText.isEmpty() && !hasFilters();
+            DeskTabs.invalidate();
+            DeskActions.reset();
             cfg = draft;
+            if (trim) worker.execute(() -> {
+                try { IndexTextCache.trim(draft.cacheMiB); }
+                catch (IOException e) {
+                    SwingUtilities.invokeLater(() -> meta.setText("缓存整理未完成，请在资源监控中检查"));
+                }
+            });
             dark = cfg.dark;
-            searchMode = cfg.searchMode;
+            if (newSearch) searchMode = cfg.searchMode;
             continuation = null;
-            advancedFilters = QueryFilters.EMPTY;
             worker.execute(DeskLibrary::readCache);
             schedule();
             hits.clear();
             last = "";
-            filter = folderScope = age = 0;
             notice = "";
             make();
-            if (!input.getText().trim().isEmpty()) {
+            if (repeat) {
                 restoring = true;
                 try { submit(); } finally { restoring = false; }
             }
@@ -827,7 +870,7 @@ public class DeskSettings extends DeskUI {
         buttons.add(new Btn("取消", 0, ()->box.dispose()));
         buttons.add(new Btn(" 保存设置 ", 2, ()->save()));
         foot.add(buttons, "East");
-        foot.add(label("只影响本地搜索窗口", 12, false, hint));
+        foot.add(label("普通设置保存后生效", 12, false, hint));
         center.add(foot, "South");
         all.add(center);
         box.setContentPane(all);

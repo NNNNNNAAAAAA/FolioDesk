@@ -89,17 +89,31 @@ public final class Acceptance {
         return sorted[(int)Math.ceil(sorted.length * fraction) - 1];
     }
 
-    private static int benchmark(boolean fragment, int repeats, PrintWriter report) throws Exception {
-        String mode = fragment ? "fragment" : "phrase";
+    private static Set<String> collect(String term, String mode) throws Exception {
+        if (!"smart".equals(mode)) return search(term, "fragment".equals(mode));
+        Set<String> names = new TreeSet<>();
+        DeskSearch.Options options = new DeskSearch.Options();
+        options.smart = true;
+        do {
+            DeskSearch task = new DeskSearch(() -> false);
+            task.run(term, DeskStart.Config.PHRASE, emptySet(), Collections.emptyList(), null, null, options);
+            for (DeskUI.Hit hit : task.hits) add(names, hit.path);
+            require(task.report.total() == 0, "Unexpected skipped candidates for " + term);
+            options.cursor = task.next;
+        } while (options.cursor != null);
+        return names;
+    }
+
+    private static int benchmark(String mode, int repeats, PrintWriter report) throws Exception {
         List<Set<String>> first = new ArrayList<>();
-        for (Test test : TESTS) first.add(search(test.term, fragment)); // warm once per query
+        for (Test test : TESTS) first.add(collect(test.term, mode)); // warm once per query
         double[] times = new double[repeats * TESTS.length];
         int correct = 0, missing = 0, extra = 0, expected = 0;
         for (int rep = 0; rep < repeats; rep++) {
             for (int i = 0; i < TESTS.length; i++) {
                 Test test = TESTS[i];
                 long start = System.nanoTime();
-                Set<String> actual = search(test.term, fragment);
+                Set<String> actual = collect(test.term, mode);
                 times[rep * TESTS.length + i] = millis(start);
                 require(actual.equals(first.get(i)), "Unstable " + mode + " results for " + test.term);
             }
@@ -125,6 +139,7 @@ public final class Acceptance {
         System.out.printf(Locale.ROOT, "RESULT %s %s exact=%d/%d expectedPairs=%d missing=%d extra=%d hotSearches=%d p50Ms=%.3f p95Ms=%.3f%n",
                 analyzer, mode, correct, TESTS.length, expected, missing, extra, times.length,
                 percentile(times, .5), percentile(times, .95));
+        if ("smart".equals(mode)) require(missing == 0 && extra == 0, "Smart match differs from the literal corpus");
         return correct;
     }
 
@@ -216,8 +231,9 @@ public final class Acceptance {
             System.out.printf(Locale.ROOT, "INDEX %s docs=%d parsed=%d initMs=%.1f buildMs=%.1f indexBytes=%d%n",
                     analyzer, indexed, parsed, initMs, indexMs, size);
             require(indexed == TOTAL && parsed == TOTAL, "Unindexed or unparsed sample");
-            int phrases = benchmark(false, repeats, report);
-            int fragments = benchmark(true, repeats, report);
+            int phrases = benchmark("phrase", repeats, report);
+            int fragments = benchmark("fragment", repeats, report);
+            benchmark("smart", repeats, report);
             require(!report.checkError(), "Query report could not be written");
             double incremental = verifyChanges();
             monitor.run();

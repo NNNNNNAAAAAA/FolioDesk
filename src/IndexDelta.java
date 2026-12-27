@@ -23,6 +23,7 @@ final class IndexDelta extends DeskLibrary {
     private static final String MAGIC = "FolioDesk file update 1";
     final Set<File> files;
     final Set<File> indexed = new LinkedHashSet<>();
+    Object requiredFailure;
 
     IndexDelta(Collection<File> changes) { files = new LinkedHashSet<>(changes); }
 
@@ -65,7 +66,7 @@ final class IndexDelta extends DeskLibrary {
         }
     }
 
-    private static Object parent(Object item, Path relative) throws Exception {
+    static Object parent(Object item, Path relative) throws Exception {
         Object folder = call(item, "getRootFolder");
         for (int i = 0; i + 1 < relative.getNameCount(); i++) {
             folder = call(folder, "getSubFolder", relative.getName(i).toString());
@@ -157,23 +158,24 @@ final class IndexDelta extends DeskLibrary {
             tree = metadata(item);
         }
 
-        boolean add(File file) throws Exception {
+        boolean add(File file, Object expectedFailure) throws Exception {
             Path path = file.toPath();
             Path rel = root.toPath().relativize(path);
             Object folder = parent(item, rel);
             if (folder == null || call(folder, "getSubFolder", file.getName()) != null) return false;
             Object old = call(folder, "getDocument", file.getName());
+            if (expectedFailure != null && (old != expectedFailure || !(Boolean)call(old, "hasErrors"))) return false;
             if (old != null && call(old, "getHtmlFolder") != null) return false;
             BasicFileAttributes a = null;
             if (!Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) {
                 a = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
                 if (!a.isRegularFile() || a.isOther() || !path.toRealPath().toString().equals(path.toString())) return false;
-            } else if (old == null) {
+            } else if (old == null || expectedFailure != null) {
                 // A deleted directory or a rename whose spelling cannot
                 // be resolved from the tree needs directory reconciliation.
                 return false;
             }
-            if (!cfg.accepts(file.getPath())) return old == null;
+            if (!cfg.accepts(file.getPath())) return expectedFailure == null && old == null;
             edits.add(new Edit(file, folder, old, a));
             return true;
         }
@@ -205,7 +207,8 @@ final class IndexDelta extends DeskLibrary {
                     if (!edit.current() || (Boolean)call(settings, "isArchive", edit.file.getName()) ||
                             (Boolean)call(visitor, "skip", asFile.newInstance(edit.file, detector))) return false;
                     edit.staged = edit.detached();
-                    if (!(Boolean)call(visitor, "index", edit.staged, edit.file, true)) return false;
+                    if (!(Boolean)call(visitor, "index", edit.staged, edit.file, true) ||
+                            (Boolean)call(edit.staged, "hasErrors")) return false;
                     check();
                     if (staged.ramBytesUsed() > 16 * MB) return false;
                 }
@@ -309,7 +312,7 @@ final class IndexDelta extends DeskLibrary {
                     if (!batch.tree.isFile()) return false;
                     batches.put(root, batch);
                 }
-                if (!batch.add(file)) return false;
+                if (!batch.add(file, requiredFailure)) return false;
                 if (file.length() > MAX_INPUT - size) return false;
                 size += file.length();
             }
@@ -326,6 +329,8 @@ final class IndexDelta extends DeskLibrary {
             for (Edit edit : batch.edits) {
                 files.add(edit.file);
                 if (edit.staged != null) indexed.add(edit.file);
+                if (edit.old != null && indexWarnings > 0 && (Boolean)call(edit.old, "hasErrors"))
+                    indexWarnings--;
             }
             rootsDone++;
             indexedFiles += count(batch.item);

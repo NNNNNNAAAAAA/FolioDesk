@@ -20,6 +20,11 @@
 !/test/SearchSmoke.java
 !/test/IndexSmoke13.java
 !/test/WorkspaceSmoke.java
+!/test/DeskSmoke16.java
+!/test/IndexSmoke16.java
+!/test/SearchSmoke16.java
+!/test/SearchStress16.java
+!/test/PreviewSmoke.java
 !/test/Acceptance.java
 !/test/AcceptanceCorpus.java
 !/test/acceptance.ps1

@@ -26,13 +26,15 @@ final class IdleMemory extends DeskUI {
     }
 
     static void checkIdle(long now) {
-        if (!cfg.trimIdle || !hidden() || busy || querying || settings) {
+        if (!cfg.trimIdle || !hidden() || busy || DeskTabs.anyQuery() || settings || PreviewCenter.detached() || QuickSearch.visible()) {
             since = 0;
             return;
         }
         if (since == 0) since = now;
         if (trimmed || now - since < TimeUnit.MINUTES.toNanos(5)) return;
         trimmed = true;
+        DeskTabs.trim();
+        PreviewCenter.release();
         // A continuation holds the user's place. Don't drop it while they are away.
         long characters = 0;
         for (Hit hit : hits) if (hit.preview != null) characters += hit.preview.length();
@@ -42,6 +44,7 @@ final class IdleMemory extends DeskUI {
             mode = searchMode;
             ++view;
             ++request;
+            DeskActions.reset();
             hits = new ArrayList<>();
             last = notice = "";
             showHits();
@@ -58,6 +61,8 @@ final class IdleMemory extends DeskUI {
         trimmed = false;
         String old = resume;
         resume = null;
+        if (old == null && !busy && !settings && selected != null && !previewHidden)
+            PreviewCenter.select(selected, keyword, displayedMode);
         if (old == null || busy || querying || settings || searchMode != mode || !last.isEmpty()
                 || !old.equals(input.getText().trim())) return;
         restoring = true;

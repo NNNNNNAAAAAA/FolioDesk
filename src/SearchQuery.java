@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: EPL-1.0
 
 import java.io.File;
+import java.io.IOException;
+import org.apache.lucene.index.IndexReader;
 import java.util.*;
 import java.util.regex.Matcher;
 
@@ -12,17 +14,35 @@ final class SearchQuery {
     private final boolean whole;
     private final FragmentSearch.Needle anchorWord;
     private final SearchRegex regex;
+    private final SearchPinyin pinyin;
+    private final SearchFuzzy fuzzy;
     private final FragmentSearch.Needle[] positive, negative;
     private final int required;
 
     static int choose(String text, int mode, DeskSearch.Options options) {
-        if (mode == DeskStart.Config.ADVANCED || mode == DeskStart.Config.REGEX || mode == DeskStart.Config.TERMS)
+        if (mode == DeskStart.Config.ADVANCED || mode == DeskStart.Config.REGEX || mode == DeskStart.Config.TERMS
+                || mode == DeskStart.Config.PINYIN || mode == DeskStart.Config.FUZZY)
             return mode;
         if (options.wholeWords || options.caseSensitive || !options.exclude.trim().isEmpty())
+            return DeskStart.Config.FRAGMENT;
+        // Tokenizers can treat different punctuation as the same separator in part numbers.
+        // On a full smart query, verify the literal identifier before displaying any result.
+        if (mode == DeskStart.Config.PHRASE && options.smart && options.resultLimit == DeskSearch.LIMIT && identifier(text))
             return DeskStart.Config.FRAGMENT;
         if (mode != DeskStart.Config.AUTO) return mode;
         return DeskLibrary.cfg.analyzer == 0 && text.codePoints().allMatch(FragmentSearch::han)
             ? DeskStart.Config.PHRASE : DeskStart.Config.FRAGMENT;
+    }
+
+    static boolean identifier(String text) {
+        if (text.length() < 3 || text.length() > FragmentSearch.MAX_LENGTH
+                || !text.codePoints().anyMatch(Character::isDigit)) return false;
+        for (int i = 1; i + 1 < text.length(); i++) {
+            if ("-‐‑–－_.,，:/\\".indexOf(text.charAt(i)) >= 0
+                    && Character.isLetterOrDigit(text.codePointBefore(i))
+                    && Character.isLetterOrDigit(text.codePointAt(i + 1))) return true;
+        }
+        return false;
     }
 
     private static void split(String text, Set<String> include, Set<String> exclude) {
@@ -56,7 +76,12 @@ final class SearchQuery {
         Comparator<String> order = options.caseSensitive ? Comparator.naturalOrder() : String.CASE_INSENSITIVE_ORDER;
         Set<String> include = new TreeSet<>(order), exclude = new TreeSet<>(order);
         split(options.exclude, exclude, exclude);
-        if (mode == DeskStart.Config.REGEX) {
+        pinyin = mode == DeskStart.Config.PINYIN ? new SearchPinyin(term) : null;
+        fuzzy = mode == DeskStart.Config.FUZZY ? new SearchFuzzy(term, options.caseSensitive, whole) : null;
+        if (special()) {
+            regex = null;
+            anchor = "";
+        } else if (mode == DeskStart.Config.REGEX) {
             regex = new SearchRegex(term, options.caseSensitive);
             anchor = regex.anchor;
         } else {
@@ -69,13 +94,19 @@ final class SearchQuery {
         }
         if (include.size() > MAX_TERMS || exclude.size() > MAX_TERMS)
             throw new IllegalArgumentException("包含和排除各最多 12 个关键词。");
-        anchorWord = regex == null ? new FragmentSearch.Needle(anchor, options.caseSensitive, whole) : null;
+        anchorWord = regex == null && !special() ? new FragmentSearch.Needle(anchor, options.caseSensitive, whole) : null;
         positive = needles(include, options.caseSensitive, whole);
         negative = needles(exclude, options.caseSensitive, whole);
         required = (1 << Math.max(1, positive.length)) - 1;
         contextual = negative.length > 0 || positive.length > 1;
-        fullScan = regex != null || contextual;
-        quickSlides = !contextual && regex == null;
+        fullScan = regex != null || contextual || special();
+        quickSlides = !fullScan;
+    }
+
+    boolean special() { return pinyin != null || fuzzy != null; }
+
+    BitSet candidates(IndexReader reader, int analyzer, Runnable poll) throws IOException {
+        return pinyin != null ? pinyin.candidates(reader, analyzer, poll) : fuzzy.candidates(reader, analyzer, poll);
     }
 
     private boolean excluded(String text, Runnable check) {
@@ -86,14 +117,16 @@ final class SearchQuery {
 
     boolean probe(String text, Runnable check) {
         if (text == null || text.isEmpty()) return false;
-        if (regex != null) return scan(text, check, true) != null;
+        if (regex != null || special()) return scan(text, check, true) != null;
         return anchorWord.find(text, 0, check) != null;
     }
 
     private SearchMatch scan(String text, Runnable check, boolean firstOnly) {
         if (text == null || text.isEmpty()) return null;
         SearchMatch hit = null;
-        if (regex != null) {
+        if (pinyin != null) hit = pinyin.scan(text, check, firstOnly);
+        else if (fuzzy != null) hit = fuzzy.scan(text, check, firstOnly);
+        else if (regex != null) {
             try {
                 Matcher matcher = regex.matcher(text, check);
                 int empty = 0;

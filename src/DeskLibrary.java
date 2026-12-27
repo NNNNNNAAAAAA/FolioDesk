@@ -43,7 +43,7 @@ public class DeskLibrary extends DeskStart {
         }
     }
 
-    private static long storageBytes(File folder) throws IOException {
+    static long storageBytes(File folder) throws IOException {
         return storageBytes(folder.toPath(), cfg == null ? null : cfg.store.toPath());
     }
 
@@ -96,6 +96,7 @@ public class DeskLibrary extends DeskStart {
         }
         Files.createDirectories(dir.toPath());
         Files.createDirectories(temp.toPath());
+        IndexJournal.reset();
         call(cls("net.sourceforge.docfetcher.util.AppUtil$Const"), "autoInit");
         call(constant("net.sourceforge.docfetcher.enums.SettingsConf$Int", "LuceneAnalyzer"), "set", cfg.analyzer);
         call(cls(M + "IndexRegistry"), "resetAnalyzer");
@@ -297,11 +298,22 @@ public class DeskLibrary extends DeskStart {
 
     static void update(IndexDelta delta) throws Exception { update(delta, false); }
 
+    static void updateScheduled(IndexDelta pending) throws Exception { update(pending, false, false, true); }
+
     static void repair() throws Exception { update(null, true); }
 
+    static void retrySelected(IndexDelta delta) throws Exception {
+        if (delta.requiredFailure == null || delta.files.size() != 1) throw new IllegalArgumentException();
+        update(delta, false, true, false);
+    }
+
     private static void update(IndexDelta delta, boolean repair) throws Exception {
+        update(delta, repair, false, false);
+    }
+
+    private static void update(IndexDelta delta, boolean repair, boolean targeted, boolean scheduled) throws Exception {
         appliedDelta = null;
-        rootsDone = indexedFiles = indexWarnings = 0;
+        rootsDone = indexedFiles = 0;
         space = false;
         guard();
         check();
@@ -310,11 +322,20 @@ public class DeskLibrary extends DeskStart {
         IOException firstFailure = null;
         int position = 0;
         try (SpaceMonitor monitor = new SpaceMonitor();
+             IndexCompression codec = new IndexCompression(cfg.compactIndex);
              IndexThrottle throttle = new IndexThrottle(cfg.indexSpeed, () -> stop)) {
-            if (delta != null && delta.apply()) {
+            if (targeted) IndexJournal.abort();
+            else delta = IndexJournal.prepare(delta, scheduled, null);
+            if (delta != null && (IndexJournal.unchanged(delta) || delta.apply())) {
                 appliedDelta = delta;
                 return;
             }
+            if (targeted) {
+                check();
+                return; // A failed single-file retry must never turn into a directory traversal.
+            }
+            if (delta != null) IndexJournal.full();
+            indexWarnings = 0;
             Set<File> damaged = repair ? IndexMaintenance.damaged(() -> stop) : Collections.emptySet();
             for (File root : cfg.dirs) {
                 check();

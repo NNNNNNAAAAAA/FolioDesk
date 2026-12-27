@@ -38,6 +38,20 @@ final class PortableUpdates {
 
     static void schedule() {
         if (!available()) return;
+        // Let startup settle first. Only the active installed bundle can maintain old packages.
+        Timer maintenance = new Timer(120000, e -> {
+            if (DeskUI.busy || DeskUI.settings || DeskTabs.anyQuery() || QuickSearch.visible()) return;
+            ((Timer)e.getSource()).stop();
+            boolean prune = DeskLibrary.cfg.pruneVersions;
+            DeskUI.worker.execute(() -> {
+                try {
+                    File exe = new File(bundle(), "FolioDesk.exe");
+                    new ProcessBuilder(exe.getCanonicalPath(), prune ? "--maintain" : "--menu-refresh")
+                            .directory(bundle()).start();
+                } catch (Exception ignored) { /* A later launch can try again. */ }
+            });
+        });
+        maintenance.start();
         Timer timer = new Timer(3600000, e -> {
             if (DeskLibrary.cfg.programUpdates && !DeskUI.busy && !DeskUI.settings) check(true);
         });

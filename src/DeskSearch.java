@@ -3,6 +3,7 @@ import java.io.*;
 import java.util.*;
 import java.util.concurrent.CancellationException;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
 /** Collect and deduplicate all search sources on the same worker as the index. */
@@ -10,33 +11,58 @@ final class DeskSearch extends DeskLibrary {
 
     interface Filter { boolean accept(File file, long modified, long bytes); }
     static final class Options {
-        boolean caseSensitive, wholeWords;
+        boolean caseSensitive, wholeWords, smart;
+        int resultLimit = LIMIT;
+        Consumer<List<DeskUI.Hit>> quick;
         String exclude = "", filterKey = "";
         Filter filter;
         Cursor cursor;
     }
 
     static final int TOTAL_CHECKS = 3072, BATCHES = 32;
+    static final int SMART_HITS = 64, SMART_CHECKS = 48;
 
     static final class Cursor {
         final FragmentSearch.Position position;
         final Set<File> seen;
         final List<Object> request;
-        final int checked, skipped, batches;
+        final int checked, skipped, batches, supplements;
+        final SearchReport report;
+        private final long retained;
+
+        // Conservative estimate for the background tab budget. Compute it
+        // once on the search worker, never traverse result paths on the EDT.
+        long retainedBytes() { return retained; }
 
         Cursor(FragmentSearch.Position position, Set<File> seen, List<Object> request,
                int checked, int skipped, int batches) {
+            this(position, seen, request, checked, skipped, batches, 0, null);
+        }
+
+        Cursor(FragmentSearch.Position position, Set<File> seen, List<Object> request,
+               int checked, int skipped, int batches, int supplements, SearchReport report) {
             this.position = position;
             this.seen = seen;
             this.request = request;
             this.checked = checked;
             this.skipped = skipped;
             this.batches = batches;
+            this.supplements = supplements;
+            this.report = report;
+            long bytes = 1024 + (report == null ? 0 : report.retainedBytes());
+            bytes += (long)position.ids.size() / 8 + 16L * position.order.size();
+            for (Map.Entry<File, String> entry : position.pending.entrySet())
+                bytes += 224 + 2L * (entry.getKey().getPath().length() + entry.getValue().length());
+            for (File file : seen) bytes += 176 + 2L * file.getPath().length();
+            for (Object value : request) if (value instanceof String) bytes += 64 + 2L * ((String)value).length();
+            retained = bytes;
         }
     }
 
     Cursor next;
-    int effectiveMode, checked, skipped, totalChecked, totalSkipped;
+    int effectiveMode, checked, skipped, totalChecked, totalSkipped, supplements;
+    boolean supplemented;
+    final SearchReport report = new SearchReport();
 
     static final int LIMIT = 5000;
     final List<DeskUI.Hit> hits = new ArrayList<>();
@@ -45,6 +71,7 @@ final class DeskSearch extends DeskLibrary {
     String note = "";
     boolean truncated;
     int missing;
+    private int hitLimit = LIMIT;
     long ms;
 
     DeskSearch(BooleanSupplier cancelled) { this.cancelled = cancelled; }
@@ -64,12 +91,26 @@ final class DeskSearch extends DeskLibrary {
 
     private void add(DeskUI.Hit hit, Filter filter) {
         if (paths.containsKey(hit.path) || !valid(hit.path)) return;
-        if (hits.size() >= LIMIT) { truncated = true; return; }
+        if (hits.size() >= hitLimit) { truncated = true; return; }
         File file = new File(hit.path);
         try {
-            if (!canRead(file)) { missing++; return; }
-        } catch (IOException | SecurityException unavailable) { missing++; return; }
-        if (filter != null && !filter.accept(file, file.lastModified(), file.length())) return;
+            if (!canRead(file)) { missing++; report.add(file, SearchReport.UNAVAILABLE); return; }
+        } catch (IOException | SecurityException unavailable) {
+            missing++;
+            report.add(file, SearchReport.UNAVAILABLE);
+            return;
+        }
+        long modified = file.lastModified();
+        if (hit.doc != null && hit.time > 0 && modified != hit.time) {
+            report.add(file, SearchReport.CHANGED);
+            return;
+        }
+        if (filter != null && !filter.accept(file, modified, file.length())) return;
+        // A filename-only hit still matches the live name. Keep the date and size in sync with filtering.
+        if (hit.time != modified && (hit.time == 0 || "文件名".equals(hit.source) && hit.markup == null)) {
+            hit.time = modified;
+            hit.finish((file.length() + 1023) / 1024);
+        }
         paths.put(hit.path, hit);
         hits.add(hit);
     }
@@ -88,27 +129,66 @@ final class DeskSearch extends DeskLibrary {
         long start = System.nanoTime();
         checkActive();
         effectiveMode = SearchQuery.choose(term, mode, options);
-        if (effectiveMode == Config.PHRASE || effectiveMode == Config.ADVANCED) {
+        if (!validScope(scope)) {
             if (options.cursor != null) throw changed();
-            indexed(term, stale, names, options.filter, scope);
+            note = "此目录不在已配置的范围内，或当前不可用";
+            if (progress != null) progress.accept(100);
+        } else if (effectiveMode == Config.PHRASE || effectiveMode == Config.ADVANCED) {
+            hitLimit = Math.max(1, Math.min(LIMIT, options.resultLimit));
+            if (options.cursor == null) indexed(term, stale, names, options.filter, scope);
+            boolean smart = effectiveMode == Config.PHRASE && options.smart && hitLimit == LIMIT
+                    && term.length() <= FragmentSearch.MAX_LENGTH
+                    && term.codePointCount(0, term.length()) >= 2 && term.codePoints().anyMatch(Character::isLetterOrDigit);
+            if (smart && hits.size() <= SMART_HITS && !truncated) {
+                supplemented = true;
+                if (options.cursor == null && options.quick != null) {
+                    checkActive();
+                    options.quick.accept(new ArrayList<>(hits));
+                    checkActive();
+                }
+                try {
+                    verified(term, mode, stale, names, progress, scope, options);
+                    String summary = "智能补查新增 " + supplements + " 份";
+                    note = summary + (note.isEmpty() ? "" : "  ·  " + note);
+                } catch (CancellationException ex) {
+                    throw ex;
+                } catch (Exception ex) {
+                    if (options.cursor != null || hits.isEmpty()) throw ex;
+                    checkActive();
+                    note = "补查未完成，已保留索引结果。可改用精确片段重试";
+                    truncated = true;
+                }
+            } else if (options.cursor != null) throw changed();
+            else if (smart && !truncated) note = "索引结果较多，可改用精确片段核对原文";
         } else {
             verified(term, mode, stale, names, progress, scope, options);
         }
         checkActive();
         if (truncated && note.isEmpty()) note = "结果已达上限，请缩小检索范围";
+        totalSkipped = Math.max(totalSkipped, report.total());
         if (missing > 0) note += (note.isEmpty() ? "" : "  ·  ") + "已跳过 " + missing + " 个失效路径，请更新索引";
         ms = (System.nanoTime() - start) / 1_000_000;
+    }
+
+    static boolean validScope(File scope) {
+        if (scope == null) return true;
+        try {
+            return scope.isAbsolute() && scope.toPath().equals(scope.toPath().normalize()) && cfg.scoped(scope)
+                    && scope.isDirectory() && scope.toPath().equals(scope.toPath().toRealPath());
+        } catch (IOException | SecurityException | java.nio.file.InvalidPathException ex) { return false; }
     }
 
     private static IllegalArgumentException changed() {
         return new IllegalArgumentException("搜索条件已变化，请重新搜索。");
     }
 
-    private Map<File, String> recognized(File scope, Set<String> stale, Filter filter) {
+    private Map<File, String> recognized(File scope, Set<String> stale, Filter filter, String literal) {
         if (!cfg.ocr || cache.isEmpty()) return Collections.emptyMap();
         Map<File, String> text = new LinkedHashMap<>();
         for (Map.Entry<String, String> x : cache.entrySet()) {
             checkActive();
+            // Reject nonmatching OCR text in memory before probing the source file.
+            if (literal != null && findOcr(x.getValue(), literal) == null) continue;
             String[] parts = x.getKey().split("\t", 5);
             if (parts.length != 5 || stale.contains(parts[4])) continue;
             File f = new File(parts[4]);
@@ -128,16 +208,21 @@ final class DeskSearch extends DeskLibrary {
                           IntConsumer progress, File scope, Options options) throws Exception {
         Cursor prev = options.cursor;
         List<Object> request = Arrays.asList(term, mode, effectiveMode, scope, options.exclude,
-            options.caseSensitive, options.wholeWords, options.filterKey, options.filter != null,
+            options.caseSensitive, options.wholeWords, supplemented, options.filterKey, options.filter != null,
             cfg.analyzer, cfg.ocr, cfg.language, cfg.pages, cfg.include, cfg.exclude);
         if (prev != null && !prev.request.equals(request)) throw changed();
         SearchQuery query = new SearchQuery(term, effectiveMode, options);
         Set<File> seen = prev == null ? new HashSet<>() : new HashSet<>(prev.seen);
+        if (prev != null) report.include(prev.report);
+        if (supplemented && prev == null) for (DeskUI.Hit hit : hits) seen.add(new File(hit.path));
+        int before = hits.size();
         int batches = prev == null ? 1 : prev.batches + 1;
         int previousChecks = prev == null ? 0 : prev.checked;
         FragmentSearch.Result result = FragmentSearch.run(query, stale, LIMIT - seen.size(), cancelled, progress,
-            scope, options.filter, names, recognized(scope, stale, options.filter),
-            prev == null ? null : prev.position, seen, TOTAL_CHECKS - previousChecks);
+            scope, options.filter, names, supplemented ? Collections.emptyMap() : recognized(scope, stale, options.filter, null),
+            prev == null ? null : prev.position, seen,
+            supplemented && prev == null ? SMART_CHECKS : TOTAL_CHECKS - previousChecks, supplemented && prev == null);
+        report.include(result.report);
         truncated = result.truncated;
         note = result.note;
         checked = result.checked;
@@ -160,11 +245,12 @@ final class DeskSearch extends DeskLibrary {
             add(h, null);
             seen.add(new File(match.path));
         }
+        if (supplemented) supplements = (prev == null ? 0 : prev.supplements) + hits.size() - before;
         if (result.next != null) {
             if (seen.size() >= LIMIT) note = "结果已达 " + LIMIT + " 份，请缩小检索范围";
             else if (totalChecked >= TOTAL_CHECKS) note = "已达累计核验上限 " + TOTAL_CHECKS + " 份，请缩小范围";
             else if (batches >= BATCHES) note = "已达 " + BATCHES + " 批，请缩小范围";
-            else next = new Cursor(result.next, seen, request, totalChecked, totalSkipped, batches);
+            else next = new Cursor(result.next, seen, request, totalChecked, totalSkipped, batches, supplements, report);
         }
         if (totalSkipped > 0 && totalChecked == 0)
             note += (note.isEmpty() ? "" : "  ·  ") + "有 " + totalSkipped + " 份候选未核验";
@@ -175,19 +261,20 @@ final class DeskSearch extends DeskLibrary {
         String q = effectiveMode == Config.PHRASE ? "\"" + term.replace("\\", "\\\\").replace("\"", "\\\"") + "\"" : term;
         for (Object d : query(q)) {
             checkActive();
-            if (hits.size() >= LIMIT) { truncated = true; break; }
+            if (hits.size() >= hitLimit) { truncated = true; break; }
             if (scope != null && !new File("" + call(d, "getPathStr")).toPath().startsWith(scope.toPath())) continue;
             DeskUI.Hit h = new DeskUI.Hit(d);
             if (!stale.contains(h.path)) add(h, filter);
+            else if (valid(h.path)) report.add(new File(h.path), SearchReport.CHANGED);
         }
-        if (effectiveMode == Config.ADVANCED) return;
+        if (effectiveMode == Config.ADVANCED || truncated) return;
         for (String row : names) {
             checkActive();
             int end = row.indexOf('\t');
             if (end < 0) continue;
             File file = new File(row.substring(0, end));
             if (scope != null && !file.toPath().startsWith(scope.toPath())) continue;
-            if (hits.size() >= LIMIT) { truncated = true; break; }
+            if (hits.size() >= hitLimit) { truncated = true; break; }
             if (!FragmentSearch.contains(file.getName(), term) || stale.contains(file.getPath())) continue;
             try {
                 String[] fields = row.split("\t");
@@ -197,7 +284,8 @@ final class DeskSearch extends DeskLibrary {
                 add(h, filter);
             } catch (NumberFormatException ignored) {}
         }
-        for (Map.Entry<File, String> x : recognized(scope, stale, filter).entrySet()) {
+        if (truncated || hitLimit != LIMIT && hits.size() == hitLimit) return;
+        for (Map.Entry<File, String> x : recognized(scope, stale, filter, term).entrySet()) {
             checkActive();
             int[] range = DeskLibrary.findOcr(x.getValue(), term);
             if (range == null) continue;

@@ -12,6 +12,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 // Only FolioDesk code is shipped. The unmodified engine comes from its publisher.
 internal static class Portable {
@@ -226,6 +227,27 @@ internal static class Portable {
         } finally { Cleanup(tmp); }
     }
 
+    static bool Prepared(string tag) {
+        try {
+            Parse(tag);
+            string versions = Join(root,"versions"), folder = Join(versions,tag);
+            if (!Directory.Exists(folder)) return false;
+            CheckPlain(versions);
+            CheckPlain(folder);
+            CheckPlain(Join(folder,"app"));
+            foreach (string file in new [] { "VERSION", "FolioDesk.exe", "LICENSE",
+                          Join("app","DeskUI.class"), Join("app","DeskStart.class") }) {
+                string member = Join(folder,file);
+                if (!File.Exists(member) || new FileInfo(member).Length == 0) return false;
+                CheckPlain(member);
+            }
+            string metadata = Join(folder,"VERSION");
+            return new FileInfo(metadata).Length < 64 && File.ReadAllText(metadata).Trim() == tag.Substring(1);
+        } catch (IOException) { return false; }
+          catch (InvalidDataException) { return false; }
+          catch (UnauthorizedAccessException) { return false; }
+    }
+
     static string Update(bool quiet) {
         string stamp = Join(data,"last-update-check");
         if (quiet && File.Exists(stamp) && DateTime.UtcNow - File.GetLastWriteTimeUtc(stamp) < TimeSpan.FromDays(1)) return "";
@@ -240,10 +262,13 @@ internal static class Portable {
             File.WriteAllText(stamp, Current.ToString());
             return "已是最新正式版  " + Current;
         }
-        if (File.Exists(Pointer) && File.ReadAllText(Pointer).Trim() == tag) {
+        if (File.Exists(Pointer) && File.ReadAllText(Pointer).Trim() == tag && Prepared(tag)) {
             File.WriteAllText(stamp, tag);
             return "已准备好 " + tag + "，请退出后重新打开。";
         }
+        string directory = Join(root,"versions",tag);
+        Check(!Directory.Exists(directory) && !File.Exists(directory),
+              "发现同名或不完整的版本目录。请先核对并移出 versions 下的 " + tag + "，再检查更新。已保留原文件。");
         string name = "FolioDesk-" + candidate + "-windows-x64.zip";
         foreach (Dictionary<string,object> asset in (System.Collections.IEnumerable)release["assets"]) {
             if ((string)asset["name"] != name) continue;
@@ -279,14 +304,262 @@ internal static class Portable {
         }
     }
 
+    const string MenuKey = @"Software\Classes\Directory\shell\FolioDesk.Search";
+    const string MenuName = "用 FolioDesk 搜索此目录";
+    static string folderArg;
+
+    static string MenuCommand(string exe) { return Quote(exe) + " --folder \"%1\""; }
+
+    static string EncodeDirectory(string value) {
+        Check(!String.IsNullOrEmpty(value) && value.Length <= 4096 &&
+            Regex.IsMatch(value, @"\A[A-Za-z]:\\[^:\x00-\x1f""]+\z") &&
+            Path.GetFullPath(value).Equals(value, StringComparison.OrdinalIgnoreCase),
+            "请选择本机的资料目录。");
+        return "--folder=" + Convert.ToBase64String(Encoding.UTF8.GetBytes(value));
+    }
+
+    static bool OwnedMenu(RegistryKey key) {
+        if (key == null || key.ValueCount != 3 || key.SubKeyCount != 1 ||
+            key.GetValue(null) as string != MenuName ||
+            !String.Equals(key.GetValue("FolioDeskOwner") as string, root, StringComparison.OrdinalIgnoreCase)) return false;
+        string icon = key.GetValue("Icon") as string;
+        if (icon == null || !icon.StartsWith("\"") || !icon.EndsWith("\"") || icon.Length < 3) return false;
+        string exe = icon.Substring(1, icon.Length - 2);
+        if (!exe.Equals(Join(root, "FolioDesk.exe"), StringComparison.OrdinalIgnoreCase)) {
+            string parent = Path.GetDirectoryName(exe);
+            if (String.IsNullOrEmpty(parent) ||
+                !String.Equals(Path.GetDirectoryName(parent), Join(root,"versions"), StringComparison.OrdinalIgnoreCase) ||
+                !exe.Equals(Join(parent,"FolioDesk.exe"),StringComparison.OrdinalIgnoreCase) ||
+                !Regex.IsMatch(Path.GetFileName(parent), @"\Av[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\z")) return false;
+        }
+        using (var command = key.OpenSubKey("command")) {
+            return command != null && command.ValueCount == 1 && command.SubKeyCount == 0 &&
+                   command.GetValue(null) as string == MenuCommand(exe);
+        }
+    }
+
+    static void WriteMenu(RegistryKey key) {
+        string exe = Join(here, "FolioDesk.exe");
+        using (var command = key.CreateSubKey("command")) command.SetValue("", MenuCommand(exe), RegistryValueKind.String);
+        key.SetValue("Icon", Quote(exe), RegistryValueKind.String);
+        key.SetValue("FolioDeskOwner", root, RegistryValueKind.String);
+        key.SetValue("", MenuName, RegistryValueKind.String);
+    }
+
+    // Only the explicit enable action may create this per-user registration.
+    // 0 = present or action succeeded, 3 = absent, 4 = unknown owner or changed values.
+    static int Menu(string mode) {
+        using (var existing = Registry.CurrentUser.OpenSubKey(MenuKey)) {
+            if (existing == null) {
+                if (mode != "--menu-enable") return 3;
+            } else {
+                if (!OwnedMenu(existing)) return 4;
+                if (mode == "--menu-status") return 0;
+                if (mode == "--menu-refresh" && (existing.GetValue("Icon") as string) == Quote(Join(here,"FolioDesk.exe"))) return 0;
+            }
+        }
+        if (mode == "--menu-disable") {
+            using (var key = Registry.CurrentUser.OpenSubKey(MenuKey, true)) {
+                if (!OwnedMenu(key)) return 4;
+                key.DeleteSubKey("command");
+                key.DeleteValue("Icon");
+                key.DeleteValue("FolioDeskOwner");
+                key.DeleteValue("");
+                if (key.SubKeyCount != 0 || key.ValueCount != 0) return 4;
+            }
+            Registry.CurrentUser.DeleteSubKey(MenuKey);
+            return 0;
+        }
+        if (mode == "--menu-refresh" && !IsActive()) return 4;
+        if (mode != "--menu-refresh" && mode != "--menu-enable") return 4;
+        using (var key = mode == "--menu-enable" ? Registry.CurrentUser.CreateSubKey(MenuKey)
+                                                  : Registry.CurrentUser.OpenSubKey(MenuKey,true)) {
+            if (key == null || (!(mode == "--menu-enable" && key.ValueCount == 0 && key.SubKeyCount == 0) && !OwnedMenu(key))) return 4;
+            WriteMenu(key);
+            return OwnedMenu(key) ? 0 : 1;
+        }
+    }
+
+    static bool IsActive() {
+        return here != root && File.Exists(Pointer) && File.ReadAllText(Pointer).Trim() == "v" + Current &&
+            new DirectoryInfo(here).FullName.Equals(Join(root,"versions","v" + Current), StringComparison.OrdinalIgnoreCase);
+    }
+
+    // File-set fingerprints of the published bundles that predate MANIFEST.sha256.
+    // Keyed by version to prevent treating arbitrary directories as managed updates.
+    static readonly Dictionary<string,string> Legacy = new Dictionary<string,string> {
+        { "v1.0.0", "f99dd093acb58eee5342593eac2bea50b227c67cccc1f04007e5ae66f38a1b6f" },
+        { "v1.0.1", "524bc2f51f96a5d4dc5f8bd6ef66f5e7982f8d80cc0207efd0effea67ef86d6d" },
+        { "v1.1.0", "56561e36bd2af3b4847a2bfe419efcf4d6e3ec51b7816ed285d890f562c99ced" },
+        { "v1.3.0", "be725f1545b4ceebcba0f2b85fa4af0582cacf110e5167c736fc0795206ae9f4" }
+    };
+
+    static void CheckPlain(string path) {
+        FileAttributes attr = File.GetAttributes(path);
+        Check((attr & (FileAttributes.ReparsePoint | FileAttributes.ReadOnly)) == 0, "跳过链接或只读文件。");
+    }
+
+    sealed class Inventory {
+        internal readonly SortedDictionary<string,string> files = new SortedDictionary<string,string>(StringComparer.Ordinal);
+        internal readonly List<string> dirs = new List<string>();
+        long total;
+
+        internal void Scan(string top, string parent, int depth) {
+            Check(depth < 6 && dirs.Count < 32, "目录层数异常。");
+            CheckPlain(parent);
+            bool any = false;
+            foreach (string item in Directory.EnumerateFileSystemEntries(parent)) {
+                any = true;
+                string path = Path.GetFullPath(item);
+                Check(path.StartsWith(top + "\\", StringComparison.OrdinalIgnoreCase), "文件超出版本范围。");
+                CheckPlain(path);
+                if (Directory.Exists(path)) {
+                    Scan(top, path, depth + 1);
+                    continue;
+                }
+                string rel = path.Substring(top.Length + 1).Replace('\\','/');
+                Check(files.Count < 4096 && (total += new FileInfo(path).Length) <= 48 * MB, "版本文件异常。");
+                if (rel == "MANIFEST.sha256") continue;
+                Check(Regex.IsMatch(rel, @"\A(FolioDesk\.exe|LICENSE|README\.md|START\.txt|THIRD_PARTY\.md|VERSION|app/([A-Za-z0-9_$]+\.class|DeskOCR\.ps1)|source/([A-Za-z0-9._/-]+))\z"),
+                      "含有未知文件。");
+                files.Add(rel, Hash(path));
+            }
+            Check(any, "文件夹为空。");
+            dirs.Add(parent);
+        }
+
+        internal string Text() {
+            StringBuilder result = new StringBuilder();
+            foreach (var item in files) result.Append(item.Value).Append("  ").Append(item.Key).Append('\n');
+            return result.ToString();
+        }
+
+        internal bool Verified(string top, string tag) {
+            if (!files.ContainsKey("FolioDesk.exe") || !files.ContainsKey("app/DeskUI.class") ||
+                !files.ContainsKey("app/DeskStart.class") || !files.ContainsKey("LICENSE") ||
+                !files.ContainsKey("VERSION") || File.ReadAllText(Join(top,"VERSION")).Trim() != tag.Substring(1)) return false;
+            string manifest = Join(top,"MANIFEST.sha256");
+            string known;
+            if (Legacy.TryGetValue(tag,out known)) {
+                if (File.Exists(manifest)) return false;
+                using (var sha = SHA256.Create())
+                    return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(Text())))
+                        .Replace("-", "").ToLowerInvariant() == known;
+            }
+            return Parse(tag) >= new Version(1,6,0) && File.Exists(manifest) &&
+                   new FileInfo(manifest).Length <= MB && File.ReadAllText(manifest,Encoding.UTF8) == Text();
+        }
+
+        internal void RemoveFiles(string top, string tag) {
+            // Validate every member first. Never perform a recursive deletion.
+            string manifest = Join(top,"MANIFEST.sha256");
+            foreach (string path in dirs) CheckPlain(path);
+            foreach (var entry in files) {
+                string path = Join(top,entry.Key);
+                CheckPlain(path);
+                using (var file = File.Open(path,FileMode.Open,FileAccess.Read,FileShare.None)) {}
+                Check(Hash(path) == entry.Value,"保留已变化的版本。");
+            }
+            Check(Verified(top,tag),"保留未核实的版本。");
+            foreach (var entry in files) {
+                string path = Path.GetFullPath(Join(top,entry.Key));
+                Check(path.StartsWith(top + "\\", StringComparison.OrdinalIgnoreCase),"路径异常。");
+                CheckPlain(path);
+                Check(Hash(path) == entry.Value,"保留已变化的版本。");
+                File.Delete(path);
+            }
+            if (!Legacy.ContainsKey(tag) && File.ReadAllText(manifest,Encoding.UTF8) == Text()) File.Delete(manifest);
+            foreach (string path in dirs) Directory.Delete(path, false);
+        }
+    }
+
+    static void Prune(string basePath, Version active) {
+        string versions = Path.GetFullPath(Join(basePath,"versions"));
+        if (!Directory.Exists(versions)) return;
+        CheckPlain(basePath);
+        CheckPlain(versions);
+        var candidates = new List<Version>();
+        foreach (string path in Directory.EnumerateDirectories(versions)) {
+            string tag = Path.GetFileName(path);
+            if (!Regex.IsMatch(tag, @"\Av[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\z")) continue;
+            try {
+                Version number = Parse(tag);
+                if (number < active && tag == "v" + number) candidates.Add(number);
+            } catch (InvalidDataException) {}
+        }
+        candidates.Sort();
+        candidates.Reverse();
+        bool keptPrevious = false;
+        foreach (Version number in candidates) {
+            string tag = "v" + number, top = Path.GetFullPath(Join(versions,tag));
+            if (!String.Equals(Path.GetDirectoryName(top),versions,StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(top,here,StringComparison.OrdinalIgnoreCase)) continue;
+            try {
+                Inventory inventory = new Inventory();
+                inventory.Scan(top, top, 0);
+                if (!inventory.Verified(top,tag)) continue;
+                if (!keptPrevious) { keptPrevious = true; continue; }
+                inventory.RemoveFiles(top,tag);
+            } catch (IOException) {} catch (UnauthorizedAccessException) {} catch (InvalidDataException) {}
+        }
+    }
+
+    static void Maintain(bool prune) {
+        if (!IsActive()) return;
+        CheckPlain(root);
+        CheckPlain(data);
+        CheckPlain(Join(root,"versions"));
+        CheckPlain(here);
+        using (var held = new FileStream(Join(data,"updates.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)) {
+            if (!IsActive()) return;
+            int menu = Menu("--menu-refresh");
+            if (prune && (menu == 0 || menu == 3)) Prune(root,Current);
+        }
+    }
+
+#if TESTING
+    static void CheckMaintenance(string zip) {
+        string sample = @"D:\资料 测试\合同 & 内部";
+        Check(MenuCommand(@"D:\portable app\FolioDesk.exe") == "\"D:\\portable app\\FolioDesk.exe\" --folder \"%1\"", "Explorer quoting");
+        string encoded = EncodeDirectory(sample);
+        Check(Encoding.UTF8.GetString(Convert.FromBase64String(encoded.Substring(9))) == sample, "Folder roundtrip");
+        foreach (string bad in new [] { @"\\host\share", @"C:\", @"D:\a\..\b", "C:\\a\" --check" }) {
+            bool refused = false;
+            try { EncodeDirectory(bad); } catch (InvalidDataException) { refused = true; }
+            Check(refused,"Expected folder rejection");
+        }
+        // All cleanup tests operate inside the updater's private, disposable sandbox.
+        string sandbox = Join(root,"test-versions"), versions = Join(sandbox,"versions");
+        foreach (string name in new [] { "v1.6.1", "v1.6.2", "v1.6.3", "v1.6.4", "v1.6.5", "v1.6.6" }) {
+            string target = Join(versions,name);
+            Extract(zip,"FolioDesk",target,48 * MB);
+            File.WriteAllText(Join(target,"VERSION"),name.Substring(1));
+            Inventory inv = new Inventory();
+            inv.Scan(target,target,0);
+            File.WriteAllText(Join(target,"MANIFEST.sha256"),inv.Text(),new UTF8Encoding(false));
+            Check(inv.Verified(target,name),"Fixture did not validate");
+        }
+        File.AppendAllText(Join(versions,"v1.6.1","README.md"),"changed");
+        File.WriteAllText(Join(versions,"v1.6.2","source","private.txt"),"custom");
+        Directory.CreateDirectory(Join(versions,"v1.6.3","empty"));
+        File.WriteAllText(Join(sandbox,"settings.txt"),"not a version");
+        Prune(sandbox,new Version(1,6,6));
+        Check(!Directory.Exists(Join(versions,"v1.6.4")) && Directory.GetDirectories(versions).Length == 5 &&
+              File.ReadAllText(Join(versions,"v1.6.2","source","private.txt")) == "custom" &&
+              File.Exists(Join(versions,"v1.6.5","FolioDesk.exe")) && File.Exists(Join(versions,"v1.6.6","FolioDesk.exe")) &&
+              File.Exists(Join(sandbox,"settings.txt")), "Version cleanup boundary");
+    }
+#endif
+
     static bool Redirect() {
-        if (here != root || !File.Exists(Pointer)) return false;
+        // A registered folder command can point at the previous bundle until the first new launch.
+        if ((here != root && folderArg == null) || !File.Exists(Pointer)) return false;
         try {
             string tag = File.ReadAllText(Pointer).Trim();
             if (Parse(tag) <= Current) return false;
             string next = Join(root,"versions",tag);
-            if (!File.Exists(Join(next,"app","DeskUI.class"))) return false;
-            Launch(Join(next,"FolioDesk.exe"), "", next, false);
+            if (!Prepared(tag)) return false;
+            Launch(Join(next,"FolioDesk.exe"), folderArg ?? "", next, false);
             return true;
         } catch { return false; }
     }
@@ -296,7 +569,7 @@ internal static class Portable {
         progress("正在启动本地搜索…");
         string cp = Join(here, "app") + ";lib/*;lang";
         string args = "-Xmx128m -Djava.library.path=lib " + Quote("-Ddesk.home=" + data) +
-            " -cp " + Quote(cp) + (verify ? " PortableProbe" : " DeskStart");
+            " -cp " + Quote(cp) + (verify ? " PortableProbe" : " DeskStart" + (folderArg == null ? "" : " " + folderArg));
         Launch(Join(engine, "jre", "bin", "javaw.exe"), args, engine, true);
     }
 
@@ -340,7 +613,8 @@ internal static class Portable {
     [STAThread]
     static int Main(string[] args) {
         string mode = args.Length == 0 ? "" : args[0];
-        bool quiet = mode=="--silent" || mode=="--verify" || mode=="--test-update";
+        bool menu = mode=="--menu-enable" || mode=="--menu-disable" || mode=="--menu-status" || mode=="--menu-refresh";
+        bool quiet = mode=="--silent" || mode=="--verify" || mode=="--test-update" || mode=="--maintain" || menu;
         try {
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
             Check(Environment.Is64BitOperatingSystem, "需要 Windows x64。");
@@ -374,14 +648,31 @@ internal static class Portable {
                     Directory.Delete(Pointer);
                     File.WriteAllText(Pointer, "v0.0.0");
                     Stage(zip,tag,digest,size,new Version(0,0,0));
-                    Check(File.ReadAllText(Pointer)==tag, "Activation failed");
+                    Check(File.ReadAllText(Pointer)==tag && Prepared(tag), "Activation failed");
+                    Check(!Prepared("v9.9.9"), "An absent update was considered ready");
+                    string startClass = Join(root,"versions",tag,"app","DeskStart.class");
+                    File.Move(startClass,startClass + ".held");
+                    Check(!Prepared(tag),"A damaged update was considered ready");
+                    File.Move(startClass + ".held",startClass);
                     rejected = false;
                     try { Stage(zip,tag,digest,size,Current); } catch (InvalidDataException) { rejected=true; }
                     Check(rejected,"Rollback accepted");
+                    CheckMaintenance(zip);
                     return 0;
                 } finally { root=parent; Cleanup(scratch); }
             }
 #endif
+            if (menu) return Menu(mode);
+            if (mode=="--maintain") { Maintain(true); return 0; }
+            if (mode=="--folder") {
+                Check(args.Length==2,"缺少目录参数。");
+                folderArg = EncodeDirectory(args[1]);
+                mode = "";
+            } else if (mode.StartsWith("--folder=",StringComparison.Ordinal)) {
+                Check(args.Length==1 && mode.Length<=18000 && Regex.IsMatch(mode,@"\A--folder=[a-zA-Z0-9+/]+=*\z"),"目录参数无效。");
+                folderArg = mode;
+                mode = "";
+            }
             if (mode=="" && Redirect()) return 0;
             Directory.CreateDirectory(data);
             Application.EnableVisualStyles();
