@@ -16,6 +16,10 @@
 
 自动整理默认保留当前版和一份可核对的上一版。原始启动器、数据目录、修改过或无法确认的旧包保留。可在「自动更新」关闭。
 
+### Windows 一键安装
+
+下载 **FolioDesk-版本号-Setup-x64.exe** 并双击，安装后自动打开。仅为当前用户安装，创建桌面和开始菜单快捷方式。安装包未签名，Windows 可能提示未知发布者。首次需联网获取约 117 MiB 的运行环境，也支持[离线安装](https://github.com/NNNNNNAAAAAA/FolioDesk/blob/main/packaging/INSTALLER.md)。已有便携版请直接在原程序中更新，避免重复安装。通过 Windows 设置卸载会保留索引和个人设置。
+
 ### Windows 便携版
 
 请下载下方 **FolioDesk-版本号-windows-x64.zip**，完整解压后双击 **FolioDesk.exe**。无需编译或单独安装 Java。GitHub 自动提供的 Source code 压缩包只包含源码。

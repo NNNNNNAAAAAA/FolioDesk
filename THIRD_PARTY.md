@@ -21,6 +21,8 @@ The launcher retrieves the publisher's original archive directly on the end user
 
 FolioDesk source matching the executable is provided in the ZIP under `source/` and in the [public repository](https://github.com/NNNNNNAAAAAA/FolioDesk) at the release tag. The application is provided under the accompanying EPL-1.0, including its warranty disclaimer and limitation of liability. This project makes no warranties on behalf of upstream contributors. The Windows .NET Framework is a system prerequisite.
 
+The optional per-user Windows installer embeds the verified portable ZIP, a FolioDesk uninstaller, an original icon, and the installer source and build instructions. The installed `installer-source` folder includes its EPL-1.0 license. The separate `source` directory corresponds to the portable application. The installer uses the same pinned upstream archive and keeps its license files intact. Neither the engine nor the JRE is embedded in the setup executable.
+
 This table identifies the principal integrations. The portable engine also has transitive dependencies. If you distribute a combined binary package, review each included artifact, its notices, source code availability obligations and applicable redistribution terms. Keep the upstream license files intact. DocFetcher Pro and proprietary editions are outside the scope of this project.
 
 The repository license text is from [SPDX EPL-1.0](https://spdx.org/licenses/EPL-1.0.html).

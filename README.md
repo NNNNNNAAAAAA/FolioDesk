@@ -1,10 +1,18 @@
 # FolioDesk
 
-A Chinese-language desktop search interface for Windows, built on the DocFetcher 1.1.27 portable engine. FolioDesk is an independent project. Prebuilt portable packages are available from GitHub Releases.
+A Chinese-language desktop search interface for Windows, built on the DocFetcher 1.1.27 portable engine. FolioDesk is an independent project. The Windows installer and portable ZIP are available from GitHub Releases.
 
 FolioDesk 是面向 Windows 的中文本地文档搜索工具。选择一个或多个文件夹，建立索引后，可以检索 PDF、Word、Excel 等文档正文，在结果旁预览命中内容。扫描件和图片可在本机识别中文、英语和德语，支持同页混排。默认使用系统关联打开文件，也可单独指定 PDF-XChange Editor。
 
 ![在两组独立查询之间切换，查看合成项目的交付计划与命中高亮](docs/search.png)
+
+## Windows 一键安装
+
+在 [GitHub Releases](https://github.com/NNNNNNAAAAAA/FolioDesk/releases/latest) 下载 **FolioDesk-版本号-Setup-x64.exe**。双击后会自动安装、创建桌面和开始菜单快捷方式并打开 FolioDesk。无需管理员权限。支持 Windows 10/11 x64 和 .NET Framework 4.8。
+
+- 首次安装需要联网获取约 117 MiB 的运行环境，请预留至少 512 MiB 可用空间。安装包未签名，Windows 可能提示未知发布者。请核对同名 `.sha256` 文件。
+- 已有便携版的用户请在原程序的设置中心更新，避免重复安装。安装版与便携版使用相同的自动更新机制。
+- 默认装到 `%LOCALAPPDATA%\Programs\FolioDesk`。通过 Windows 设置卸载会保留索引和个人设置。详见[离线安装、卸载与构建说明](https://github.com/NNNNNNAAAAAA/FolioDesk/blob/main/packaging/INSTALLER.md)。
 
 ## Windows 便携版
 
@@ -16,7 +24,7 @@ FolioDesk 是面向 Windows 的中文本地文档搜索工具。选择一个或�
 
 ### 应用更新
 
-- 便携版默认每天通过 HTTPS 查询该仓库的最新正式版。设置中心的“自动更新”页面可关闭或手动检查。查询只涉及程序版本和公开发布信息，无需 GitHub 账号，不上传文档、路径或索引。
+- 安装版和便携版默认每天通过 HTTPS 查询该仓库的最新正式版。设置中心的“自动更新”页面可关闭或手动检查。查询只涉及程序版本和公开发布信息，无需 GitHub 账号，不上传文档、路径或索引。
 - 启动器检查仓库标识、版本号、下载地址、文件长度和 GitHub 提供的资产摘要。校验通过后解压到 `versions`，下次双击原始启动器切换，保留原始代码、配置和索引。更新检查不影响正在运行的查询。1.6.1 起，启动器还会检查待安装包的文件清单。启动前会用内嵌摘要核对 `app` 下的 Java 类和 OCR 脚本。摘要只能检查文件一致性，发布者身份需要单独验证。
 - 「自动整理旧版本」默认开启。应用从已激活的更新目录运行约两分钟后，在空闲时保留当前版和一份可核对的上一版。只整理 `versions` 中可核对完整清单的旧包，跳过未知、修改过、有额外文件或含有链接的目录。原始启动器、共用运行环境和资料库均保留。可在「自动更新」关闭。
 - 如需回退，先关闭自动更新，退出程序，将 `data/active-version` 改名为 `active-version.bak`，再打开原始启动器。也可在退出后将该文件改成保留版本的目录名，如 `v1.3.0`。移动便携目录或回退前，请先关闭开机自启并移除已注册的目录菜单。
@@ -41,7 +49,7 @@ $engine = 'C:\Apps\DocFetcher-1.1.27-Windows-64bit-Portable'
 
 | 选项 | 行为 |
 | --- | --- |
-| 开机自启 | 默认关闭。启用后在当前 Windows 用户登录时启动。仅 Windows 便携版提供此项。 |
+| 开机自启 | 默认关闭。启用后在当前 Windows 用户登录时启动。Windows 安装版和便携版均支持。 |
 | 登录后延迟 30 秒启动 | 默认关闭。从系统启动 FolioDesk 启动器时起等待 30 秒再进入 Java。等待期间手动打开仍立即响应，已运行的窗口不会被抢到前台。 |
 | 启动后隐藏到托盘 | 默认关闭。首次打开时只显示托盘图标，手动双击启动器同样适用。再次双击可唤醒。初始设置、右键搜索目录及托盘初始化失败时会显示窗口。 |
 | 关闭窗口时收起到托盘 | 独立控制 × 和 Esc 的行为。隐藏启动不会替你更改此项。 |
@@ -62,7 +70,7 @@ $engine = 'C:\Apps\DocFetcher-1.1.27-Windows-64bit-Portable'
 - 在窗口内按 **Ctrl + Shift + Q** 即可打开快速浮窗。也可在「快捷键与后台」启用「快捷键打开快速浮窗」。原全局组合键默认仍唤醒主窗口。浮窗对全部索引目录做连续词组检索，至少输入两个字符，最多显示 8 条。**↑ / ↓** 选择，**Enter** 打开选中项，**Ctrl + Enter** 转入完整搜索，**Esc** 关闭。浮窗不写搜索历史。
 - **Ctrl + T / Ctrl + W** 新建或关闭标签，**Ctrl + Page Up / Page Down** 切换。最多 8 个标签，各自保留输入、搜索模式、列表和筛选。索引查询排队执行。后台标签合计保留最多 2,000 条结果，结果与续查状态另设约 8 MiB 的估算预算。超限或长时间隐藏时可回收后台结果，返回时按需重查，已回收的续查从头开始。标签只保留到退出程序。
 - 「搜索与打开 → 边输入边搜索」默认关闭。开启后，主窗口输入 2 至 256 个字符，停顿后预查，不写历史或启动智能补查。按回车执行完整搜索。主窗口与浮窗共用可调的停顿时间，默认 450 毫秒。
-- 便携版可在「快捷键与后台 → 管理右键菜单」添加或移除[资源管理器目录菜单](https://learn.microsoft.com/en-us/windows/desktop/shell/context-menu-handlers)。只在明确启用时为当前用户创建 `HKCU\Software\Classes\Directory\shell\FolioDesk.Search`。在 Windows 11 可从「显示更多选项」查找。仅接收已配置的本机资料目录及子目录，不会自动添加目录或建库。
+- 安装版和便携版可在「快捷键与后台 → 管理右键菜单」添加或移除[资源管理器目录菜单](https://learn.microsoft.com/en-us/windows/desktop/shell/context-menu-handlers)。只在明确启用时为当前用户创建 `HKCU\Software\Classes\Directory\shell\FolioDesk.Search`。在 Windows 11 可从「显示更多选项」查找。仅接收已配置的本机资料目录及子目录，不会自动添加目录或建库。
 
 ## 查找文档
 
@@ -164,7 +172,7 @@ $engine = 'C:\Apps\DocFetcher-1.1.27-Windows-64bit-Portable'
 
 ## 存储与隐私
 
-便携版的默认数据目录位于程序旁的 `data`，使用源码启动的默认数据目录为 `%LOCALAPPDATA%\FolioDesk`。本项目没有上传文档的功能。索引、路径、预览、压缩正文、目录请求与变更断点、OCR 缓存和失败记录、筛选方案、收藏与启用后的搜索历史可能包含敏感信息，请妥善保管，不要将数据目录提交到 Git 或公开同步。关闭 OCR 会停止检索缓存，原有文字仍保留在本地。
+安装版和便携版的默认数据目录位于程序旁的 `data`，使用源码启动的默认数据目录为 `%LOCALAPPDATA%\FolioDesk`。本项目没有上传文档的功能。索引、路径、预览、压缩正文、目录请求与变更断点、OCR 缓存和失败记录、筛选方案、收藏与启用后的搜索历史可能包含敏感信息，请妥善保管，不要将数据目录提交到 Git 或公开同步。关闭 OCR 会停止检索缓存，原有文字仍保留在本地。
 
 默认 Java 堆上限 1,400 MiB，进程和 OCR 的总内存还包括堆外开销。本地资料库达到 2 GiB 或相关磁盘剩余空间低于 12 GiB 时会请求停止更新。检查按间隔执行，解析或合并文件可能暂时超出阈值。超大、加密、损坏或不支持的文档可能只有文件名可查。默认不展开压缩包。
 

@@ -42,3 +42,8 @@
 !/packaging/START.txt
 !/packaging/release.ps1
 !/packaging/RELEASE.md
+!/packaging/Setup.cs
+!/packaging/installer.ps1
+!/packaging/INSTALLER.md
+!/test/SetupSmoke.cs
+!/packaging/installer.sha256

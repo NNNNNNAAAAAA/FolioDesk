@@ -15,7 +15,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 // Only FolioDesk code is shipped. The unmodified engine comes from its publisher.
-internal static class Portable {
+internal static partial class Portable {
     const string Repo = "NNNNNNAAAAAA/FolioDesk";
     const string Api = "https://api.github.com/repos/" + Repo;
     const string EngineName = "DocFetcher-1.1.27-Windows-64bit-Portable";
@@ -172,7 +172,8 @@ internal static class Portable {
                         Check(Hash(zip) == EngineHash, "官方运行包校验失败。");
                         failure = null;
                         break;
-                    } catch (Exception e) { failure = e; }
+                    } catch (OperationCanceledException) { throw; }
+                      catch (Exception e) { failure = e; }
                 }
                 if (failure != null) throw new IOException("无法获取官方运行包。可将原始 " + EngineName + ".zip 放到启动器旁重试。\n" + failure.Message);
             }
