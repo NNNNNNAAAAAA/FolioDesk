@@ -151,18 +151,84 @@ public final class StartupSmoke18 {
         require(Files.isDirectory(DeskLibrary.dir.toPath()), "index removed");
     }
 
+    private static void menu(java.awt.Font font) {
+        String[] labels = font == null ? new String[]{"Open search","Settings","Exit FolioDesk"}
+                                      : new String[]{"打开搜索","设置中心","退出 FolioDesk"};
+        for (int action=0; action<3; action++) {
+            int[] invoked = {0,0,0};
+            TrayMenu popup = new TrayMenu(DeskUI.frame.getGraphicsConfiguration(), font, 14,
+                    () -> invoked[0]++, () -> invoked[1]++, () -> invoked[2]++);
+            try {
+                for (int i=0; i<labels.length; i++) {
+                    JButton button = popup.rows[i];
+                    require(labels[i].equals(button.getText()), "tray label " + i);
+                    require(button.getX()==6 && button.getWidth()+12==popup.getWidth(),"tray row not full width");
+                    require(button.getFont().canDisplayUpTo(labels[i]) == -1, "tray missing glyph " + i);
+                    require(button.getWidth() >= 48 + button.getFontMetrics(button.getFont()).stringWidth(labels[i]),
+                            "clipped text " + i);
+                    require(button.getAccessibleContext().getAccessibleName().equals(labels[i]), "tray accessibility");
+                }
+                if (action == 1) popup.rows[action].getActionMap().get("ENTER")
+                        .actionPerformed(new java.awt.event.ActionEvent(popup,0,"ENTER"));
+                else popup.rows[action].doClick(0);
+                require(invoked[action]==1 && invoked[0]+invoked[1]+invoked[2]==1 && !popup.isDisplayable(),
+                        "tray callback and disposal " + action);
+            } finally { popup.dispose(); }
+        }
+    }
+
+    private static void labels() {
+        String missing = "FolioDesk-No-Such-Font-181";
+        require(TrayMenu.chooseFont(13, missing)==null, "unknown font silently substituted");
+        menu(null);
+        java.awt.Font zh = TrayMenu.chooseFont(14, missing, "Microsoft YaHei UI", "Microsoft YaHei", "Dialog");
+        if (zh!=null) menu(zh);
+        java.awt.Rectangle screen = new java.awt.Rectangle(-1920,-240,1920,1080);
+        java.awt.Insets safe = new java.awt.Insets(8,40,52,16);
+        java.awt.Dimension size = new java.awt.Dimension(200,140);
+        java.awt.Rectangle usable = new java.awt.Rectangle(-1880,-232,1864,1020);
+        for (int x : new int[]{-1920,-1100,-1}) for (int y : new int[]{-240,100,839}) {
+            java.awt.Point p = TrayMenu.position(new java.awt.Point(x,y),screen,safe,size);
+            require(usable.contains(new java.awt.Rectangle(p,size)), "tray crosses work area");
+        }
+    }
+
+    private static TrayMenu visibleMenu() {
+        TrayMenu found = null;
+        for (java.awt.Window w : java.awt.Window.getWindows()) if (w instanceof TrayMenu && w.isShowing()) {
+            require(found == null,"duplicate tray popup");
+            found = (TrayMenu)w;
+        }
+        return found;
+    }
+
     private static void tray() throws Exception {
         if (!java.awt.SystemTray.isSupported()) throw new AssertionError("Windows tray unavailable");
         java.awt.SystemTray tray = java.awt.SystemTray.getSystemTray();
         int old = tray.getTrayIcons().length;
         WakeSupport.apply(conf,false);
         require(!DeskUI.frame.isVisible() && tray.getTrayIcons().length==old+1,"tray without window");
+        java.awt.TrayIcon icon = tray.getTrayIcons()[old];
+        require(icon.getPopupMenu()==null, "native menu would cover Swing menu");
+        java.awt.event.MouseEvent right = new java.awt.event.MouseEvent(DeskUI.frame,
+                java.awt.event.MouseEvent.MOUSE_RELEASED, System.currentTimeMillis(), 0, 0, 0, 1, true,
+                java.awt.event.MouseEvent.BUTTON3);
+        for (java.awt.event.MouseListener listener : icon.getMouseListeners()) listener.mouseReleased(right);
+        TrayMenu popup = visibleMenu();
+        require(popup != null && !DeskUI.frame.isVisible(), "right click opened the main window");
+        if (TrayMenu.chooseFont(14,"Microsoft YaHei UI")!=null)
+            require(popup.rows[0].getText().equals("打开搜索"), "expected Chinese menu");
+        System.out.println("Tray font: " + popup.rows[0].getFont() + " / " + popup.rows[0].getText());
+        ((JComponent)popup.getContentPane()).getActionMap().get("ESCAPE")
+                .actionPerformed(new java.awt.event.ActionEvent(popup,0,"ESCAPE"));
+        require(!popup.isDisplayable() && visibleMenu()==null, "escape did not dismiss tray");
+        for (java.awt.event.MouseListener listener : icon.getMouseListeners()) listener.mouseReleased(right);
         conf.closeToTray=true;
         WakeSupport.apply(conf,false);
         require(tray.getTrayIcons().length==old+1,"duplicate tray icon");
         conf.startHidden=conf.closeToTray=false;
         WakeSupport.apply(conf,false);
-        require(tray.getTrayIcons().length==old,"tray cleanup");
+        require(tray.getTrayIcons().length==old && visibleMenu()==null,"tray cleanup");
     }
 
     public static void main(String[] args) {
@@ -173,6 +239,7 @@ public final class StartupSmoke18 {
             SwingUtilities.invokeAndWait(() -> {
                 try {
                     settings();
+                    labels();
                     if (checkTray) tray();
                     idle();
                 } catch (Exception ex) { throw new RuntimeException(ex); }

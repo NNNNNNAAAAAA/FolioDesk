@@ -65,11 +65,13 @@ final class WakeSupport {
     }
 
     private static void wake() {
+        TrayMenu.dismiss();
         if (DeskLibrary.cfg.quickWindow && !DeskUI.settings && !DeskUI.busy) QuickSearch.show();
         else showSearch();
     }
 
     static void showSearch() {
+        TrayMenu.dismiss();
         QuickSearch.hide();
         JFrame frame = DeskUI.frame;
         if (!frame.isVisible()) frame.setVisible(true);
@@ -103,6 +105,7 @@ final class WakeSupport {
     }
 
     private static void removeTray() {
+        TrayMenu.dismiss();
         if (tray != null) SystemTray.getSystemTray().remove(tray);
         tray = null;
     }
@@ -110,22 +113,17 @@ final class WakeSupport {
     private static void ensureTray() throws IOException {
         if (tray != null) return;
         if (!SystemTray.isSupported()) throw new IOException("当前系统不支持托盘，请关闭收起到托盘选项。");
-        PopupMenu menu = new PopupMenu();
-        MenuItem open = new MenuItem("打开搜索");
-        MenuItem options = new MenuItem("设置中心");
-        MenuItem quit = new MenuItem("退出 FolioDesk");
-        open.addActionListener(e -> showSearch());
-        options.addActionListener(e -> { showSearch(); DeskUI.options(); });
-        quit.addActionListener(e -> exit());
-        menu.add(open);
-        menu.add(options);
-        menu.addSeparator();
-        menu.add(quit);
-        TrayIcon icon = new TrayIcon(DeskUI.frame.getIconImage(), "FolioDesk", menu);
+        TrayIcon icon = new TrayIcon(DeskUI.frame.getIconImage(), "FolioDesk");
         icon.setImageAutoSize(true);
         icon.addMouseListener(new MouseAdapter() {
+            @Override public void mouseReleased(MouseEvent e) {
+                if (tray == icon && (e.isPopupTrigger() || e.getButton() == MouseEvent.BUTTON3))
+                    TrayMenu.open(e.getPoint());
+            }
             @Override public void mouseClicked(MouseEvent e) {
+                if (tray != icon) return;
                 if (e.getButton() == MouseEvent.BUTTON1) showSearch();
+                else if (e.getButton() == MouseEvent.BUTTON3 && !TrayMenu.visible()) TrayMenu.open(e.getPoint());
             }
         });
         try {
