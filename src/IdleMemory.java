@@ -16,8 +16,14 @@ final class IdleMemory extends DeskUI {
     static void start() {
         frame.addComponentListener(new ComponentAdapter() {
             @Override public void componentShown(ComponentEvent e) { restore(); }
+            @Override public void componentHidden(ComponentEvent e) { checkIdle(System.nanoTime()); }
         });
-        frame.addWindowStateListener(e -> { if ((e.getNewState() & Frame.ICONIFIED) == 0) restore(); });
+        frame.addWindowStateListener(e -> {
+            if ((e.getNewState() & Frame.ICONIFIED) == 0) restore();
+            else checkIdle(System.nanoTime());
+        });
+        // A window created in the tray never receives componentHidden on its first start.
+        checkIdle(System.nanoTime());
         new Timer(30000, e -> checkIdle(System.nanoTime())).start();
     }
 
@@ -26,7 +32,7 @@ final class IdleMemory extends DeskUI {
     }
 
     static void checkIdle(long now) {
-        if (!cfg.trimIdle || !hidden() || busy || DeskTabs.anyQuery() || settings || PreviewCenter.detached() || QuickSearch.visible()) {
+        if (!cfg.trimIdle || !hidden() || busy || querying || DeskTabs.anyQuery() || settings || PreviewCenter.detached() || QuickSearch.visible()) {
             since = 0;
             return;
         }

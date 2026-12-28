@@ -304,9 +304,103 @@ internal static class Portable {
         }
     }
 
+    // A single, visible per-user Run value. No machine registration, service or
+    // permanent helper. Never infer consent from portable profile files.
+    const string StartupKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    const string StartupName = "FolioDesk";
+    const int Off = 0, Foreign = 4, Stale = 5, LongPath = 6, On = 10, Delayed = 11;
+    const int DelayMilliseconds = 30000;
+
+    static bool Known(int state) { return state == Off || state == On || state == Delayed; }
+
+    static string LoginCommand(string exe, int state) {
+        return Quote(exe) + (state == Delayed ? " --login-delayed" : " --login");
+    }
+
+    static bool OurLauncher(string exe) {
+        if (String.Equals(exe, Join(root,"FolioDesk.exe"),StringComparison.OrdinalIgnoreCase)) return true;
+        string folder = Path.GetDirectoryName(exe);
+        return !String.IsNullOrEmpty(folder) &&
+            String.Equals(Path.GetDirectoryName(folder), Join(root,"versions"),StringComparison.OrdinalIgnoreCase) &&
+            Regex.IsMatch(Path.GetFileName(folder), @"\Av[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\z") &&
+            String.Equals(exe, Join(folder,"FolioDesk.exe"),StringComparison.OrdinalIgnoreCase);
+    }
+
+    static int ReadStartup(RegistryKey key) {
+        if (key == null) return Off;
+        object raw = key.GetValue(StartupName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+        if (raw == null) return Array.Exists(key.GetValueNames(),
+            n => String.Equals(n, StartupName, StringComparison.OrdinalIgnoreCase)) ? Foreign : Off;
+        string value = raw as string;
+        if (value == null || key.GetValueKind(StartupName) != RegistryValueKind.String) return Foreign;
+        Match match = Regex.Match(value, "\\A\"([^\"\\x00-\\x1f]+)\" --login(-delayed)?\\z");
+        try {
+            if (!match.Success || !OurLauncher(match.Groups[1].Value)) return Foreign;
+        } catch (ArgumentException) { return Foreign; }
+          catch (PathTooLongException) { return Foreign; }
+        return match.Groups[2].Success ? Delayed : On;
+    }
+
+    static int StartupStatus() {
+        using (var key = Registry.CurrentUser.OpenSubKey(StartupKey)) return ReadStartup(key);
+    }
+
+    // Only the explicit settings operation may add a missing value. Check again
+    // with the writable handle before changing it, including on rollback.
+    static int SetStartup(RegistryKey key, int expected, int next) {
+        int state = ReadStartup(key);
+        if (state == Foreign) return Foreign;
+        if (!Known(expected) || !Known(next) || state != expected) return Stale;
+        if (next == Off) {
+            if (state != Off) key.DeleteValue(StartupName);
+        } else {
+            string cmd = LoginCommand(Join(here,"FolioDesk.exe"),next);
+            if (cmd.Length > 260) return LongPath;
+            if (!String.Equals(cmd, key.GetValue(StartupName) as string, StringComparison.OrdinalIgnoreCase))
+                key.SetValue(StartupName, cmd, RegistryValueKind.String);
+        }
+        return ReadStartup(key) == next ? 0 : Stale;
+    }
+
+    static int ChangeStartup(string[] args) {
+        int expected, next;
+        if (args.Length != 3 || !Int32.TryParse(args[1],out expected) || !Int32.TryParse(args[2],out next) ||
+                !Known(expected) || !Known(next) || expected == next) return Stale;
+        if (next != Off) {
+            CheckApplication(here);
+            Check(File.Exists(Join(here,"FolioDesk.exe")), "未找到便携版启动器。");
+        }
+        using (var key = next == Off ? Registry.CurrentUser.OpenSubKey(StartupKey,true)
+                                    : Registry.CurrentUser.CreateSubKey(StartupKey)) {
+            return key == null ? Stale : SetStartup(key,expected,next);
+        }
+    }
+
+    static bool RefreshStartup() {
+        int current = StartupStatus();
+        if (current == Off || current == Foreign) return true;
+        // A disabled or changed entry stays that way even if maintenance races it.
+        using (var key = Registry.CurrentUser.OpenSubKey(StartupKey,true))
+            return key != null && SetStartup(key,current,current) == 0;
+    }
+
+    static bool LoginAllowed(int state, bool wait) {
+        return state == Delayed || (!wait && state == On);
+    }
+
+    static bool LoginReady(bool wait) {
+        if (!LoginAllowed(StartupStatus(), wait)) return false;
+        if (wait) {
+            // Wait before opening the JVM or the launch lock. A manual launch is immediate.
+            Thread.Sleep(DelayMilliseconds);
+            if (!LoginAllowed(StartupStatus(), true)) return false;
+        }
+        return Ready(engine);
+    }
+
     const string MenuKey = @"Software\Classes\Directory\shell\FolioDesk.Search";
     const string MenuName = "用 FolioDesk 搜索此目录";
-    static string folderArg;
+    static string launchArg;
 
     static string MenuCommand(string exe) { return Quote(exe) + " --folder \"%1\""; }
 
@@ -325,13 +419,7 @@ internal static class Portable {
         string icon = key.GetValue("Icon") as string;
         if (icon == null || !icon.StartsWith("\"") || !icon.EndsWith("\"") || icon.Length < 3) return false;
         string exe = icon.Substring(1, icon.Length - 2);
-        if (!exe.Equals(Join(root, "FolioDesk.exe"), StringComparison.OrdinalIgnoreCase)) {
-            string parent = Path.GetDirectoryName(exe);
-            if (String.IsNullOrEmpty(parent) ||
-                !String.Equals(Path.GetDirectoryName(parent), Join(root,"versions"), StringComparison.OrdinalIgnoreCase) ||
-                !exe.Equals(Join(parent,"FolioDesk.exe"),StringComparison.OrdinalIgnoreCase) ||
-                !Regex.IsMatch(Path.GetFileName(parent), @"\Av[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\z")) return false;
-        }
+        if (!OurLauncher(exe)) return false;
         using (var command = key.OpenSubKey("command")) {
             return command != null && command.ValueCount == 1 && command.SubKeyCount == 0 &&
                    command.GetValue(null) as string == MenuCommand(exe);
@@ -517,11 +605,54 @@ internal static class Portable {
         using (var held = new FileStream(Join(data,"updates.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)) {
             if (!IsActive()) return;
             int menu = Menu("--menu-refresh");
-            if (prune && (menu == 0 || menu == 3)) Prune(root,Current);
+            bool startupReady = RefreshStartup();
+            if (prune && startupReady && (menu == 0 || menu == 3)) Prune(root,Current);
         }
     }
 
 #if TESTING
+    static void CheckStartup() {
+        // Tests never reference the Windows Run key. Exercise real value types in
+        // a unique, temporary leaf and keep any unrelated test value intact.
+        string scratch = @"Software\FolioDesk-Check-" + Guid.NewGuid().ToString("N");
+        string previous = here;
+        try {
+            here = Join(root,"versions","v1.8.0");
+            using (var key = Registry.CurrentUser.CreateSubKey(scratch)) {
+                key.SetValue("Keep","other");
+                Check(ReadStartup(key)==Off && SetStartup(key,On,On)==Stale && ReadStartup(key)==Off,
+                    "Maintenance created a disabled startup entry");
+                Check(SetStartup(key,Off,On)==0 && ReadStartup(key)==On &&
+                    (string)key.GetValue(StartupName)==Quote(Join(here,"FolioDesk.exe"))+" --login",
+                    "Incorrect immediate startup command");
+                Check(SetStartup(key,Off,Delayed)==Stale && ReadStartup(key)==On, "Stale edit");
+                Check(SetStartup(key,On,Delayed)==0 && ReadStartup(key)==Delayed, "Delayed startup");
+                here = Join(root,"versions","v1.9.0");
+                Check(SetStartup(key,Delayed,Delayed)==0 &&
+                    (string)key.GetValue(StartupName)==Quote(Join(here,"FolioDesk.exe"))+" --login-delayed",
+                    "Update dropped the delay or retained an obsolete path");
+                Check(SetStartup(key,Delayed,Off)==0 && ReadStartup(key)==Off, "Removal");
+                foreach (string value in new [] { LoginCommand(Join(root,"another copy","FolioDesk.exe"),On),
+                        Quote(Join(here,"FolioDesk.exe"))+" --login --other", "unrelated", "" }) {
+                    key.SetValue(StartupName,value);
+                    Check(SetStartup(key,On,Off)==Foreign && SetStartup(key,Off,On)==Foreign &&
+                        (string)key.GetValue(StartupName)==value, "Modified a foreign installation");
+                }
+                key.SetValue(StartupName,17,RegistryValueKind.DWord);
+                Check(SetStartup(key,On,Off)==Foreign && (int)key.GetValue(StartupName)==17 &&
+                    (string)key.GetValue("Keep")=="other","Changed foreign settings");
+                key.DeleteValue(StartupName);
+                key.DeleteValue("Keep");
+            }
+            Check(DelayMilliseconds==30000 && LoginAllowed(On,false) && LoginAllowed(Delayed,true) &&
+                  LoginAllowed(Delayed,false) && !LoginAllowed(Off,false) && !LoginAllowed(On,true) &&
+                  !LoginAllowed(Foreign,false), "Logon timing or cancellation");
+        } finally {
+            here = previous;
+            Registry.CurrentUser.DeleteSubKey(scratch,false);
+        }
+    }
+
     static void CheckMaintenance(string zip) {
         string sample = @"D:\资料 测试\合同 & 内部";
         Check(MenuCommand(@"D:\portable app\FolioDesk.exe") == "\"D:\\portable app\\FolioDesk.exe\" --folder \"%1\"", "Explorer quoting");
@@ -556,14 +687,14 @@ internal static class Portable {
 #endif
 
     static bool Redirect() {
-        // A registered folder command can point at the previous bundle until the first new launch.
-        if ((here != root && folderArg == null) || !File.Exists(Pointer)) return false;
+        // Folder and logon commands may point at the previous bundle until maintenance.
+        if ((here != root && launchArg == null) || !File.Exists(Pointer)) return false;
         try {
             string tag = File.ReadAllText(Pointer).Trim();
             if (Parse(tag) <= Current) return false;
             string next = Join(root,"versions",tag);
             if (!Prepared(tag)) return false;
-            Launch(Join(next,"FolioDesk.exe"), folderArg ?? "", next, false);
+            Launch(Join(next,"FolioDesk.exe"), launchArg ?? "", next, false);
             return true;
         } catch { return false; }
     }
@@ -581,7 +712,7 @@ internal static class Portable {
         progress("正在启动本地搜索…");
         string cp = Join(here, "app") + ";lib/*;lang";
         string args = "-Xmx128m -Djava.library.path=lib " + Quote("-Ddesk.home=" + data) +
-            " -cp " + Quote(cp) + (verify ? " PortableProbe" : " DeskStart" + (folderArg == null ? "" : " " + folderArg));
+            " -cp " + Quote(cp) + (verify ? " PortableProbe" : " DeskStart" + (launchArg == null ? "" : " " + launchArg));
         Launch(Join(engine, "jre", "bin", "javaw.exe"), args, engine, true);
     }
 
@@ -626,7 +757,10 @@ internal static class Portable {
     static int Main(string[] args) {
         string mode = args.Length == 0 ? "" : args[0];
         bool menu = mode=="--menu-enable" || mode=="--menu-disable" || mode=="--menu-status" || mode=="--menu-refresh";
-        bool quiet = mode=="--silent" || mode=="--verify" || mode=="--test-update" || mode=="--maintain" || menu;
+        bool startup = mode=="--startup-status" || mode=="--startup-set";
+        bool login = mode=="--login" || mode=="--login-delayed";
+        bool quiet = mode=="--silent" || mode=="--verify" || mode=="--test-update" || mode=="--maintain" ||
+                     mode=="--maintain-no-prune" || menu || startup || login;
         try {
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
             Check(Environment.Is64BitOperatingSystem, "需要 Windows x64。");
@@ -680,20 +814,29 @@ internal static class Portable {
                     rejected = false;
                     try { Stage(zip,tag,digest,size,Current); } catch (InvalidDataException) { rejected=true; }
                     Check(rejected,"Rollback accepted");
+                    CheckStartup();
                     CheckMaintenance(zip);
                     return 0;
                 } finally { root=parent; Cleanup(scratch); }
             }
 #endif
             if (menu) return Menu(mode);
-            if (mode=="--maintain") { Maintain(true); return 0; }
-            if (mode=="--folder") {
+            if (mode=="--startup-status") return StartupStatus();
+            if (mode=="--startup-set") return ChangeStartup(args);
+            if (mode=="--maintain" || mode=="--maintain-no-prune") { Maintain(mode=="--maintain"); return 0; }
+            if (login || mode=="--show") {
+                if (args.Length != 1) return 1;
+                if (login && !LoginReady(mode=="--login-delayed")) return 0;
+                // A redirected delayed launch has already waited in the original launcher.
+                launchArg = login ? "--login" : "--show";
+                mode = "";
+            } else if (mode=="--folder") {
                 Check(args.Length==2,"缺少目录参数。");
-                folderArg = EncodeDirectory(args[1]);
+                launchArg = EncodeDirectory(args[1]);
                 mode = "";
             } else if (mode.StartsWith("--folder=",StringComparison.Ordinal)) {
                 Check(args.Length==1 && mode.Length<=18000 && Regex.IsMatch(mode,@"\A--folder=[a-zA-Z0-9+/]+=*\z"),"目录参数无效。");
-                folderArg = mode;
+                launchArg = mode;
                 mode = "";
             }
             if (mode=="" && Redirect()) return 0;

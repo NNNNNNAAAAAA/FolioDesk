@@ -135,7 +135,15 @@ final class WakeSupport {
     }
 
     // Register the new binding first. A conflict or failed save must leave the old key working.
+    static boolean needsTray(DeskStart.Config config) {
+        return config.closeToTray || config.startHidden;
+    }
+
     static void apply(DeskStart.Config next, boolean save) throws Exception {
+        apply(next, save, null);
+    }
+
+    static void apply(DeskStart.Config next, boolean save, StartupRegistration.Change startup) throws Exception {
         WindowsHotkey old = hotkey;
         WindowsHotkey candidate = null;
         boolean hadTray = tray != null;
@@ -145,8 +153,8 @@ final class WakeSupport {
                     candidate = old;
                 else candidate = new WindowsHotkey(next.wakeMods, next.wakeKey, WakeSupport::wake);
             }
-            if (next.closeToTray) ensureTray();
-            if (save) next.save();
+            if (needsTray(next)) ensureTray();
+            if (save) StartupRegistration.save(next, startup);
         } catch (Exception e) {
             if (candidate != null && candidate != old) candidate.close();
             if (!hadTray) removeTray();
@@ -154,7 +162,7 @@ final class WakeSupport {
         }
         hotkey = candidate;
         if (old != null && old != hotkey) old.close();
-        if (!next.closeToTray) removeTray();
+        if (!needsTray(next)) removeTray();
         if (tray != null) tray.setToolTip(hotkey == null ? "FolioDesk" :
                 "FolioDesk  ·  " + WindowsHotkey.label(hotkey.modifiers, hotkey.key));
     }
@@ -163,7 +171,9 @@ final class WakeSupport {
         try {
             apply(DeskLibrary.cfg, false);
         } catch (Exception e) {
-            if (DeskLibrary.cfg.closeToTray) {
+            // Never strand a hidden window if the tray or shortcut could not be registered.
+            if (!DeskUI.frame.isVisible()) DeskUI.frame.setVisible(true);
+            if (needsTray(DeskLibrary.cfg)) {
                 try { ensureTray(); } catch (Exception ignored) {}
             }
             JOptionPane.showMessageDialog(DeskUI.frame, e.getMessage() + "\n请在设置中心的“快捷键与后台”中调整。");

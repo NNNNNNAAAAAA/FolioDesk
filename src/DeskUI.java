@@ -1654,15 +1654,22 @@ public class DeskUI extends DeskLibrary {
         }
     }
 
+    static boolean startInTray(Config config, boolean settingsFirst, String directory, boolean show) {
+        return config.startHidden && !settingsFirst && directory == null && !show;
+    }
+
     public static void main(String[] args) {
         try {
             Files.createDirectories(home.toPath());
             String directory = null;
             for (String arg : args) if (arg.startsWith(FolderRequests.ARG)) directory = FolderRequests.decode(arg);
             final String folderArg = directory;
+            boolean login = Arrays.asList(args).contains("--login");
             handle = new RandomAccessFile(new File(home, "run.lock"), "rw");
             for (int i = 0; i < 20 && lock == null; i++) {
                 lock = handle.getChannel().tryLock();
+                // A delayed sign-in launch must never interrupt an existing session.
+                if (lock == null && login) return;
                 if (lock == null && folderArg != null) { FolderRequests.post(folderArg); return; }
                 if (lock == null) Thread.sleep(150);
             }
@@ -1678,8 +1685,9 @@ public class DeskUI extends DeskLibrary {
             total = Math.max(0, count() - stale.size() + names.size());
             indexSize = LibraryStatus.used();
             boolean optionsFirst = cfg.dirs.isEmpty() || Arrays.asList(args).contains("settings");
+            boolean hidden = startInTray(cfg, optionsFirst, folderArg, Arrays.asList(args).contains("--show"));
             SwingUtilities.invokeAndWait(()->{
-                window(true);
+                window(!hidden);
                 {
                     WakeSupport.start();
                     if (optionsFirst) invokeLater(()->options());

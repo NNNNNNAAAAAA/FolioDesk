@@ -30,6 +30,7 @@ public class DeskStart extends EngineBridge {
         boolean programUpdates = true;
         boolean wakeEnabled = false;
         boolean closeToTray = false;
+        boolean startHidden = false;
         int wakeMods = 12;
         String wakeKey = "F";
         boolean ocr = false;
@@ -99,6 +100,7 @@ public class DeskStart extends EngineBridge {
             preview = val("preview", 5, 1, 10);
             wakeEnabled = Boolean.parseBoolean(get("wakeEnabled", "false"));
             closeToTray = Boolean.parseBoolean(get("closeToTray", "false"));
+            startHidden = Boolean.parseBoolean(get("startHidden", "false"));
             wakeMods = val("wakeMods", 12, 1, 15);
             wakeKey = get("wakeKey", "F");
             programUpdates = Boolean.parseBoolean(get("programUpdates", "true"));
@@ -208,6 +210,7 @@ public class DeskStart extends EngineBridge {
             p.setProperty("indexSpeed", Integer.toString(indexSpeed));
             p.setProperty("rememberQueries", Boolean.toString(rememberQueries));
             p.setProperty("trimIdle", Boolean.toString(trimIdle));
+            p.setProperty("startHidden", Boolean.toString(startHidden));
             String[] keys = {"searchMode", "watch", "pdfEditor", "pdfJump", "wakeEnabled", "closeToTray", "wakeMods", "wakeKey", "programUpdates", "memory", "limit", "reserve", "interval", "analyzer", "scale", "layout", "pages", "batch", "preview", "dark", "ocr", "phrase", "include", "exclude", "language", "family", "store", "roots"};
             Object[] vals = {searchMode, watch, pdfEditor, pdfJump, wakeEnabled, closeToTray, wakeMods, wakeKey, programUpdates, memory, limit, reserve, interval, analyzer, scale, layout, pages, batch, preview, dark, ocr, phrase, include, exclude, language, family, store.equals(home) ? "" : store, roots()};
             for (int i = 0; i < keys.length; i++) p.setProperty(keys[i], "" + vals[i]);
@@ -234,22 +237,24 @@ public class DeskStart extends EngineBridge {
     }
 
     static void start(Config c, boolean show) throws Exception {
-        start(c, show, null);
+        // A restart requested in Settings should always bring the user back.
+        start(c, show, null, "--show");
     }
 
-    private static void start(Config c, boolean show, String folder) throws Exception {
+    private static void start(Config c, boolean show, String folder, String mode) throws Exception {
         Files.createDirectories(new File(home, "temp").toPath());
         String exe = new File("jre/bin/javaw.exe").getCanonicalPath();
         ProcessBuilder pb = new ProcessBuilder(exe, "-Xmx" + c.memory + "m", "-XX:SoftRefLRUPolicyMSPerMB=30", "-Xss2m", "-Djava.library.path=lib", "-Djava.io.tmpdir=" + new File(home, "temp").getPath(), "-Ddesk.home=" + home, "-cp", classes().getPath() + ";lib/*;lang", "DeskUI");
         if (show || c.dirs.isEmpty()) pb.command().add("settings");
         if (folder != null) pb.command().add(folder);
+        if ("--login".equals(mode) || "--show".equals(mode)) pb.command().add(mode);
         pb.start();
     }
 
     public static void main(String[] args) {
         try {
             String arg = args.length == 0 ? "" : args[0];
-            start(Config.load(), arg.equals("settings"), arg.startsWith("--folder=") ? arg : null);
+            start(Config.load(), arg.equals("settings"), arg.startsWith("--folder=") ? arg : null, arg);
         } catch (Exception e) {
             javax.swing.JOptionPane.showMessageDialog(null, "启动失败  " + e.getMessage());
         }

@@ -26,7 +26,7 @@ $src = Join-Path $PSScriptRoot 'src'
 $tests = @('Smoke')
 if ($TestAll) {
     $tests += @('FragmentSmoke', 'IndexSmoke', 'WorkflowSmoke', 'OcrSmoke', 'SearchSmoke', 'IndexSmoke13', 'WorkspaceSmoke',
-        'IndexSmoke16', 'SearchSmoke16', 'PreviewSmoke', 'DeskSmoke16',
+        'IndexSmoke16', 'SearchSmoke16', 'PreviewSmoke', 'DeskSmoke16', 'StartupSmoke18',
         'OcrSettings17', 'OcrFusion17', 'OcrSession17', 'OcrMultilingual17')
 }
 elseif ($TestOcr) { $tests += 'OcrSmoke' }

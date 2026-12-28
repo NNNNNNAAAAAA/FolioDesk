@@ -12,7 +12,7 @@ import javax.swing.plaf.basic.*;
 /** Modal settings editor. Changes are checked before saving or restarting the JVM. */
 public class DeskSettings extends DeskUI {
     static final String[] tabs = {"目录与规则", "自动更新", "存储与资源", "搜索与打开", "文字识别", "外观与布局", "快捷键与后台"};
-    static final String[] desc = {"选择要检索的本地目录，并缩小文件范围。", "程序运行时可后台更新索引，不添加开机启动项。", "为当前资料库设置空间保护，限制 Java 堆内存。", "选择默认搜索模式、中文分词器和 PDF 阅读器。", "使用本机 Windows OCR，图片和文字留在本机。", "调整搜索窗口的主题、文字和预览比例。", "无需切换窗口，直接唤醒 FolioDesk 搜索。"};
+    static final String[] desc = {"选择要检索的本地目录，并缩小文件范围。", "分别设置软件版本和资料索引的更新方式。", "为当前资料库设置空间保护，限制 Java 堆内存。", "选择默认搜索模式、中文分词器和 PDF 阅读器。", "使用本机 Windows OCR，图片和文字留在本机。", "调整搜索窗口的主题、文字和预览比例。", "管理全局快捷键、登录自启、托盘与空闲内存。"};
     Config draft;
     JDialog box;
     JPanel pages;
@@ -426,6 +426,10 @@ public class DeskSettings extends DeskUI {
 
     Toggle wakeEnabled;
     Toggle closeToTray;
+    Toggle startHidden, runAtLogin, loginDelay, backgroundTrim;
+    JLabel loginStatus;
+    int loginState = StartupRegistration.ERROR;
+    boolean loginRead;
     JComboBox<String> wakeKey;
     JLabel comboPreview;
     final Btn[] modifiers = new Btn[4];
@@ -440,8 +444,59 @@ public class DeskSettings extends DeskUI {
         comboPreview.setText(WindowsHotkey.label(wakeMods, (String)wakeKey.getSelectedItem()));
     }
 
+    void showLoginState(int state) {
+        loginState = state;
+        boolean known = StartupRegistration.known(state);
+        runAtLogin.setSelected(state == StartupRegistration.ON || state == StartupRegistration.DELAYED);
+        loginDelay.setSelected(state == StartupRegistration.DELAYED);
+        runAtLogin.setEnabled(known);
+        loginDelay.setEnabled(known && runAtLogin.isSelected());
+        String text = known ? "仅当前 Windows 用户。移动便携目录前请先关闭自启。"
+                : state == StartupRegistration.FOREIGN ? "同名启动项不属于此安装，已保留原项。"
+                : "启动项不可用。请使用 Windows 便携版并检查用户权限。";
+        loginStatus.setText(text);
+        loginStatus.setToolTipText(text);
+    }
+
+    void readLoginState() {
+        if (loginRead) return;
+        loginRead = true;
+        if (!PortableUpdates.available()) { showLoginState(StartupRegistration.ERROR); return; }
+        new SwingWorker<Integer, Void>() {
+            protected Integer doInBackground() { return StartupRegistration.read(); }
+            protected void done() {
+                if (!box.isDisplayable()) return;
+                try { showLoginState(get()); }
+                catch (Exception unavailable) { showLoginState(StartupRegistration.ERROR); }
+            }
+        }.execute();
+    }
+
+    StartupRegistration.Change loginChange() {
+        return StartupRegistration.change(loginState, runAtLogin.isSelected(), loginDelay.isSelected());
+    }
+
+    void startupOptions(JPanel page) {
+        runAtLogin = new Toggle(false);
+        loginDelay = new Toggle(false);
+        runAtLogin.setEnabled(false);
+        loginDelay.setEnabled(false);
+        runAtLogin.addItemListener(e -> loginDelay.setEnabled(runAtLogin.isEnabled() && runAtLogin.isSelected()));
+        opt(page, "开机自启", "登录 Windows 后自动运行 FolioDesk，保存设置后生效。", runAtLogin);
+        loginStatus = label("正在核对当前用户的启动项…", 12, false, hint);
+        loginStatus.setBorder(new EmptyBorder(0, 5, 0, 0));
+        put(page, loginStatus, 25);
+        opt(page, "登录后延迟 30 秒启动", "只延迟自动启动。手动打开仍立即响应。", loginDelay);
+        opt(page, "启动后隐藏到托盘", "首次启动时不弹出主窗口，双击启动器可唤醒。", startHidden = new Toggle(draft.startHidden));
+    }
+
     JPanel hotkeys() {
         JPanel page = stack();
+        startupOptions(page);
+        opt(page, "关闭窗口时收起到托盘", "点 × 或按 Esc 后继续运行，可从托盘菜单退出。", closeToTray = new Toggle(draft.closeToTray));
+        backgroundTrim = new Toggle(draft.trimIdle);
+        backgroundTrim.setModel(trimIdle.getModel());
+        opt(page, "空闲时释放内存", "后台空闲 5 分钟后释放预览和大型结果。保留索引。", backgroundTrim);
         opt(page, "全局搜索快捷键", "在其他应用中按下组合键，唤醒并选中搜索框。", wakeEnabled = new Toggle(draft.wakeEnabled));
         Card card = new Card(14, paper, edge, 16);
         JPanel body = pane(0, 12);
@@ -477,11 +532,10 @@ public class DeskSettings extends DeskUI {
         card.add(body);
         put(page, card, 148);
         opt(page, "快捷键打开快速浮窗", "关闭时唤醒主窗口。窗口内按 Ctrl + Shift + Q 也能打开浮窗。", quickWindow = new Toggle(draft.quickWindow));
-        opt(page, "关闭窗口时收起到托盘", "点 × 或按 Esc 后继续运行，可从托盘菜单退出。", closeToTray = new Toggle(draft.closeToTray));
         if (PortableUpdates.available())
             opt(page, "资源管理器目录菜单", "仅当前用户，按需启用或移除。只搜索已配置的目录。", new Btn("管理右键菜单", 1, () -> FolderRequests.menu(box)));
         note(page, "部分 Win 组合键由系统保留，可改选其他组合。Ctrl + K 始终用于窗口内搜索。");
-        note(page, "完全退出后快捷键失效。不会添加开机启动项。");
+        note(page, "完全退出后快捷键失效。系统禁用的自启项需在 Windows 启动应用中恢复。");
         return page;
     }
 
@@ -890,6 +944,7 @@ public class DeskSettings extends DeskUI {
         draft.cacheMiB = num(cacheMiB, 0, 8, 16, 32, 64, 128, 256);
         draft.typingDelay = num(typingDelay, 150, 300, 450, 600, 900, 1200, 1800);
         draft.closeToTray = closeToTray.isSelected();
+        draft.startHidden = startHidden.isSelected();
         draft.wakeMods = wakeMods;
         draft.wakeKey = (String) wakeKey.getSelectedItem();
         if (draft.wakeEnabled && (wakeMods & 11) == 0) throw new IOException("请至少选择 Win、Ctrl、Alt 中的一项。");
@@ -930,7 +985,7 @@ public class DeskSettings extends DeskUI {
                 request++;
                 querying = false;
             }
-            WakeSupport.apply(draft, true);
+            WakeSupport.apply(draft, true, loginChange());
             if (restart) {
                 start(draft);
                 System.exit(0);
@@ -976,6 +1031,7 @@ public class DeskSettings extends DeskUI {
         heading.setText(tabs[n]);
         sub.setText(desc[n]);
         if (n == 2 || n == 4) loadUsage();
+        if (n == 6) readLoginState();
     }
 
     DeskSettings() throws Exception {

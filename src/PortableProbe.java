@@ -5,7 +5,7 @@ public final class PortableProbe {
         for (String type : new String[] {
                 "DeskUI", "DeskSettings", "DeskSearch", "FragmentSearch", "FragmentSlides", "FolderMonitor",
                 "LibraryStatus", "IndexBreakdown", "PdfOpen", "PreviewText", "OcrPage", "OcrWorker",
-                "IdleMemory", "IndexDelta", "IndexDuplicates", "IndexMaintenance", "IndexThrottle",
+                "IdleMemory", "StartupRegistration", "IndexDelta", "IndexDuplicates", "IndexMaintenance", "IndexThrottle",
                 "LibraryTools", "MatchLocations", "OcrFailure", "OcrPages", "OcrText", "OcrView",
                 "OcrSession", "OcrFusion", "OcrLanguages", "DeskSettings$OcrChoice",
                 "QueryFilters", "QueryPanel", "QueryShelf", "SearchMatch", "SearchQuery", "SearchRegex",

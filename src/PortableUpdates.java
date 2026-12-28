@@ -46,7 +46,7 @@ final class PortableUpdates {
             DeskUI.worker.execute(() -> {
                 try {
                     File exe = new File(bundle(), "FolioDesk.exe");
-                    new ProcessBuilder(exe.getCanonicalPath(), prune ? "--maintain" : "--menu-refresh")
+                    new ProcessBuilder(exe.getCanonicalPath(), prune ? "--maintain" : "--maintain-no-prune")
                             .directory(bundle()).start();
                 } catch (Exception ignored) { /* A later launch can try again. */ }
             });
