@@ -4,6 +4,8 @@ import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 /** The indexing worker owns at most one PDF renderer and one Windows OCR process. */
@@ -12,13 +14,16 @@ final class OcrWorker implements Closeable {
     private static final long FILE_TIME = TimeUnit.MINUTES.toNanos(4);
     private static final long PAGE_TIME = TimeUnit.SECONDS.toNanos(75);
     private static final int MAX_OUTPUT = 2 * 1024 * 1024;
+    private static final Semaphore OCR = new Semaphore(1, true);
     private final long started = System.nanoTime();
     private final String language;
+    private final OcrSession.Report report;
     private final Path scratch;
 
-    private OcrWorker(String language) throws IOException {
+    private OcrWorker(String language, OcrSession.Report report) throws IOException {
         if (!language.matches("[a-zA-Z0-9-]{2,40}")) throw new IOException("OCR 语言设置无效");
         this.language = language;
+        this.report = report;
         scratch = Files.createTempDirectory(DeskLibrary.temp.toPath(), "foliodesk-ocr-");
     }
 
@@ -27,9 +32,15 @@ final class OcrWorker implements Closeable {
     }
 
     static String recognize(File source, OcrPages pages, String language) throws Exception {
-        try (OcrWorker worker = new OcrWorker(language)) {
+        return recognize(source, pages, language, null);
+    }
+
+    static String recognize(File source, OcrPages pages, String language, OcrSession.Report report) throws Exception {
+        try (OcrWorker worker = new OcrWorker(language, report)) {
             if (OcrPages.pdf(source)) return worker.pdf(source, pages);
-            return truncate(worker.image(source));
+            String text = worker.image(source);
+            if (text.length() > MAX_TEXT) throw new IOException("识别文字超过单文件保护值，已保留原结果");
+            return text;
         }
     }
 
@@ -130,25 +141,37 @@ final class OcrWorker implements Closeable {
         }
     }
 
-    private static String truncate(String value) {
-        if (value.length() <= MAX_TEXT) return value;
-        int n = Character.isHighSurrogate(value.charAt(MAX_TEXT - 1)) ? MAX_TEXT - 1 : MAX_TEXT;
-        return value.substring(0, n);
+    // The preview and index have separate executors. Yield between PDF pages
+    // and keep both cancellation and the original deadlines active in the queue.
+    static <T> T serial(OcrSession.Check check, Callable<T> work) throws Exception {
+        while (!OCR.tryAcquire(75, TimeUnit.MILLISECONDS)) check.run();
+        try {
+            check.run();
+            return work.call();
+        } finally { OCR.release(); }
     }
 
     private String image(File source) throws Exception {
-        DeskLibrary.check();
-        String exe = System.getenv("SystemRoot") + "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
-        String script = new File(DeskStart.classes(), "DeskOCR.ps1").getCanonicalPath();
-        ProcessBuilder command = new ProcessBuilder(exe, "-NoLogo", "-NoProfile", "-NonInteractive",
-                "-WindowStyle", "Hidden", "-File", script, "-Language", language);
         long phase = System.nanoTime();
-        Process proc = command.directory(DeskLibrary.temp).redirectErrorStream(true).start();
+        return serial(() -> checkDeadline(phase), () -> readImage(source, phase));
+    }
+
+    private String readImage(File source, long phase) throws Exception {
+        boolean multi = OcrSession.multi(language);
+        ProcessBuilder command = multi ? OcrSession.command("-Session") : OcrSession.command("-Language", language);
+        Process proc = command.directory(DeskLibrary.temp).start();
         try {
             // Send the local path on stdin so command lines don't reveal document names.
-            try (OutputStream stdin = proc.getOutputStream()) {
-                stdin.write((source.getCanonicalPath() + "\n").getBytes(StandardCharsets.UTF_8));
+            OutputStream stdin = proc.getOutputStream();
+            stdin.write((source.getCanonicalPath() + "\n").getBytes(StandardCharsets.UTF_8));
+            if (multi) {
+                stdin.flush();
+                OcrSession session = new OcrSession(proc, () -> checkDeadline(phase));
+                OcrSession.Result page = session.recognize(language);
+                if (report != null) report.add(page);
+                return ViewOcr.layout(page, 0, 0).text.toString();
             }
+            stdin.close();
             ByteArrayOutputStream text = new ByteArrayOutputStream();
             InputStream stdout = proc.getInputStream();
             byte[] buffer = new byte[8192];

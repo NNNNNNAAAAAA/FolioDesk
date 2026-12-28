@@ -435,6 +435,9 @@ public class DeskLibrary extends DeskStart {
     static volatile Map<String, String> cache = Collections.emptyMap();
     static final List<File> queue = new ArrayList<>();
     private static volatile Map<String, OcrText> ocrRecords = Collections.emptyMap();
+    // Auto may read older language records without duplicating them in ocr.gz.
+    // Donor reuse and writes always consult the exact-mode records above.
+    private static volatile Map<String, OcrText> visibleOcr = Collections.emptyMap();
     private static boolean cacheReadable;
 
     static String id(File f) {
@@ -443,7 +446,7 @@ public class DeskLibrary extends DeskStart {
 
     static boolean needsOcr(File f) {
         if (!cfg.ocr) return false;
-        OcrText record = ocrRecords.get(id(f));
+        OcrText record = visibleOcr.get(id(f));
         if (record != null && (!OcrPages.pdf(f) || record.covers(cfg.pages))) return false;
         try {
             return !OcrFailure.deferred(f, OcrPages.parse(f, "", cfg.pages));
@@ -473,7 +476,7 @@ public class DeskLibrary extends DeskStart {
 
     static int ocrPage(File file, int index) {
         if (!cfg.ocr || !valid(file.getPath())) return 0;
-        OcrText record = ocrRecords.get(id(file));
+        OcrText record = visibleOcr.get(id(file));
         return record == null ? 0 : record.page(index);
     }
 
@@ -481,7 +484,7 @@ public class DeskLibrary extends DeskStart {
         try {
             if (cfg.ocr && canRead(file)) {
                 String key = id(file);
-                OcrText record = ocrRecords.get(key);
+                OcrText record = visibleOcr.get(key);
                 if (record != null) return record.view(term);
                 String fallback = cache.get(key);
                 if (fallback != null) return new OcrView(fallback, 0);
@@ -495,13 +498,36 @@ public class DeskLibrary extends DeskStart {
     }
 
     private static void publishCache(Map<String, OcrText> entries) {
-        Map<String, String> text = new LinkedHashMap<>();
-        for (Map.Entry<String, OcrText> item : entries.entrySet()) {
-            String[] fields = item.getKey().split("\t", 5);
-            if (cfg.language.equals(fields[0]) && valid(fields[4]))
-                text.put(item.getKey(), item.getValue().text);
+        Map<String, OcrText> visible = new LinkedHashMap<>();
+        boolean auto = OcrLanguages.AUTO.equals(cfg.language);
+        // The newest compatible reading wins per page, then the actual auto
+        // readings take precedence. No cross-mode aliases in fixed/mixed mode.
+        for (int pass = auto ? 0 : 1; pass <= 1; pass++) {
+            for (Map.Entry<String, OcrText> item : entries.entrySet()) {
+                String key = item.getKey();
+                String[] fields = key.split("\t", 5);
+                String language = fields[0];
+                if (cfg.language.equals(language) != (pass == 1)) continue;
+                if (pass == 0) {
+                    if (!OcrLanguages.normalize(language).equals(language)) continue;
+                    key = cfg.language + key.substring(language.length());
+                }
+                if (!valid(fields[4])) continue;
+                OcrText result = item.getValue(), previous = visible.get(key);
+                if (previous != null) {
+                    try { result = previous.overlay(result); }
+                    catch (IOException overBudget) {
+                        // Never expand the view beyond the per-file limit.
+                        if (result.text.trim().isEmpty()) result = previous;
+                    }
+                }
+                visible.put(key, result);
+            }
         }
+        Map<String, String> text = new LinkedHashMap<>();
+        for (Map.Entry<String, OcrText> item : visible.entrySet()) text.put(item.getKey(), item.getValue().text);
         ocrRecords = Collections.unmodifiableMap(entries);
+        visibleOcr = Collections.unmodifiableMap(visible);
         cache = Collections.unmodifiableMap(text);
         cacheReadable = true;
     }
@@ -510,6 +536,7 @@ public class DeskLibrary extends DeskStart {
         OcrFailure.read();
         cache = Collections.emptyMap();
         ocrRecords = Collections.emptyMap();
+        visibleOcr = Collections.emptyMap();
         File file = cacheFile();
         cacheReadable = Files.notExists(file.toPath(), LinkOption.NOFOLLOW_LINKS);
         if (!cfg.ocr || !Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) || file.length() > 12 * MB) return;
@@ -546,6 +573,9 @@ public class DeskLibrary extends DeskStart {
     private static void storeOcr(String key, OcrText result) throws Exception {
         Map<String, OcrText> entries = new LinkedHashMap<>(ocrRecords);
         OcrText previous = entries.get(key);
+        OcrText readable = visibleOcr.get(key);
+        // An empty re-read must not obscure a good page from a previous mode.
+        if (readable != null && readable != previous) readable.merge(result, true);
         if (previous != null) result = previous.merge(result, true);
         String path = key.split("\t", 5)[4];
         String prefix = cfg.language + "\t";
@@ -611,7 +641,15 @@ public class DeskLibrary extends DeskStart {
         return runOcr(f, OcrPages.parse(f, pages, cfg.pages), false);
     }
 
+    static String recognize(File f, String pages, OcrSession.Report report) throws Exception {
+        return runOcr(f, OcrPages.parse(f, pages, cfg.pages), false, report);
+    }
+
     private static String runOcr(File f, OcrPages request, boolean queued) throws Exception {
+        return runOcr(f, request, queued, null);
+    }
+
+    private static String runOcr(File f, OcrPages request, boolean queued, OcrSession.Report report) throws Exception {
         if (!cfg.ocr || !canRead(f) || !imageFile(f.getName())) throw new IOException("未启用 OCR 或文件不可用");
         if (!cacheReadable) throw new IOException("OCR 缓存无法读取，已保留原文件。请先备份并检查缓存。");
         guard();
@@ -621,7 +659,7 @@ public class DeskLibrary extends DeskStart {
         try (SpaceMonitor monitor = new SpaceMonitor()) {
             if (f.length() > 50 * MB) throw new IOException("超过 OCR 的 50 MB 保护值");
             answer = queued ? reuseOcr(f) : null;
-            if (answer == null) answer = OcrWorker.recognize(f, request, cfg.language);
+            if (answer == null) answer = OcrWorker.recognize(f, request, cfg.language, report);
             check();
             if (!key.equals(id(f)) || !canRead(f)) throw new IOException("文件正在变更");
             storeOcr(key, OcrText.create(key, answer, request));

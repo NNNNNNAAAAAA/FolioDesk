@@ -7,6 +7,7 @@ public final class PortableProbe {
                 "LibraryStatus", "IndexBreakdown", "PdfOpen", "PreviewText", "OcrPage", "OcrWorker",
                 "IdleMemory", "IndexDelta", "IndexDuplicates", "IndexMaintenance", "IndexThrottle",
                 "LibraryTools", "MatchLocations", "OcrFailure", "OcrPages", "OcrText", "OcrView",
+                "OcrSession", "OcrFusion", "OcrLanguages", "DeskSettings$OcrChoice",
                 "QueryFilters", "QueryPanel", "QueryShelf", "SearchMatch", "SearchQuery", "SearchRegex",
                 "DeskTabs", "DeskActions", "QuickSearch", "ResultFiles", "ResourcePanel", "FilterPresets", "FolderRequests",
                 "IndexTextCache", "IndexJournal", "IndexResources", "IndexFailures", "IndexCompression",

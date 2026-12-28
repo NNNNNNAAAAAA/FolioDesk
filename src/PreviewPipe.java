@@ -154,6 +154,10 @@ final class PreviewPipe {
         return cancelled || DeskLibrary.cfg != conf || Thread.currentThread().isInterrupted();
     }
 
+    void checkOcr() {
+        if (obsolete()) throw new CancellationException();
+    }
+
     private void changed(boolean first) throws IOException {
         if (obsolete()) throw new CancellationException();
         if (!DeskLibrary.canRead(file)) throw new IOException("原件不可用，请更新索引");

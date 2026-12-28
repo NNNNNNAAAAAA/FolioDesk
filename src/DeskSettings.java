@@ -4,6 +4,7 @@ import java.awt.*;
 import java.awt.event.*;
 import java.io.*;
 import java.util.*;
+import java.util.List;
 import javax.swing.*;
 import javax.swing.border.*;
 import javax.swing.plaf.basic.*;
@@ -30,7 +31,7 @@ public class DeskSettings extends DeskUI {
     JComboBox<String> reserve;
     JComboBox<String> interval;
     JComboBox<String> analyzer;
-    JComboBox<String> language;
+    OcrChoice language;
     JComboBox<String> pageCount;
     JComboBox<String> batch;
     JComboBox<String> family;
@@ -645,18 +646,198 @@ public class DeskSettings extends DeskUI {
         return p;
     }
 
+    /** No OCR process is launched until the user asks for an inventory. */
+    static final class OcrChoice extends Card {
+        static final int SMART = 0, MIX = 1, FIXED = 2, CUSTOM = 3;
+        private static final Icon CHECKBOX = new Icon() {
+            public int getIconWidth() { return 16; }
+            public int getIconHeight() { return 16; }
+            public void paintIcon(Component item, Graphics graphics, int x, int y) {
+                Graphics2D g = (Graphics2D)graphics.create();
+                aa(g);
+                g.translate(x, y);
+                if (((JCheckBox)item).isSelected()) {
+                    g.setColor(c(2710486, 3696600));
+                    g.fillRoundRect(0, 0, 16, 16, 6, 6);
+                    g.setColor(Color.WHITE);
+                    g.setStroke(new BasicStroke(1.8f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                    g.drawPolyline(new int[]{4, 7, 12}, new int[]{8, 11, 5}, 3);
+                } else {
+                    g.setColor(hint);
+                    g.drawRoundRect(1, 1, 14, 14, 5, 5);
+                }
+                g.dispose();
+            }
+        };
+        final JComboBox<String> mode, fixed;
+        final JCheckBox[] languages = new JCheckBox[3];
+        final CardLayout controls = new CardLayout();
+        final JPanel options = new JPanel(controls);
+        final JLabel status = label("", 13, true, ink);
+        final JLabel detail = label("", 12, false, hint);
+        final Btn check = new Btn("检测语言包", 1, this::detect);
+        SwingWorker<List<String>, Void> probe;
+        List<String> installed;
+        boolean failed;
+
+        OcrChoice(String value) {
+            super(14, paper, edge, 15);
+            String key = OcrLanguages.normalize(value);
+            int index = OcrLanguages.TAGS.indexOf(key);
+            int initial = OcrLanguages.AUTO.equals(key) ? SMART : OcrLanguages.MIXED.equals(key) ? MIX : index >= 0 ? FIXED : CUSTOM;
+            JPanel body = pane(0, 7);
+            mode = pick(initial, "智能自动", "多语言混合", "固定语言", "自定义组合");
+            mode.getAccessibleContext().setAccessibleName("识别模式");
+            JPanel top = pane(8, 0);
+            top.add(label("识别模式", 14, true, ink));
+            top.add(mode, "East");
+            body.add(top, "North");
+
+            options.setOpaque(false);
+            options.add(label("逐页判断中文、英语和德语，按需补充识别。", 13, false, hint), "" + SMART);
+            options.add(label("依次识别中文、英语和德语，按位置合并同页文字。", 13, false, hint), "" + MIX);
+            JPanel single = pane(8, 0);
+            single.add(label("仅使用指定语言", 13, false, hint));
+            fixed = pick(index, "简体中文", "英语 · English", "德语 · Deutsch");
+            fixed.getAccessibleContext().setAccessibleName("固定识别语言");
+            single.add(centered(fixed), "East");
+            options.add(single, "" + FIXED);
+
+            JPanel custom = pane(6, 0);
+            custom.add(label("至少选择两种", 13, false, hint));
+            JPanel choices = row(4);
+            List<String> selected = OcrLanguages.tags(initial == CUSTOM ? key : "mix-zh-en");
+            for (int i = 0; i < languages.length; i++) {
+                String tag = OcrLanguages.TAGS.get(i);
+                JCheckBox item = languages[i] = new JCheckBox(OcrLanguages.label(tag), selected.contains(tag));
+                item.setOpaque(false);
+                item.setIcon(CHECKBOX);
+                item.setCursor(new Cursor(Cursor.HAND_CURSOR));
+                item.setFont(font(13, false));
+                item.setForeground(ink);
+                item.addActionListener(e -> refresh());
+                choices.add(item);
+            }
+            custom.add(centered(choices), "East");
+            options.add(custom, "" + CUSTOM);
+            body.add(options);
+
+            JPanel bottom = pane(8, 0);
+            JPanel report = pane(0, 3);
+            report.add(status, "North");
+            report.add(detail);
+            bottom.add(report);
+            check.setToolTipText("检查本机 Windows 离线 OCR 语言包，不会下载安装。");
+            bottom.add(centered(check), "East");
+            body.add(bottom, "South");
+            add(body);
+            mode.addActionListener(e -> refresh());
+            fixed.addActionListener(e -> refresh());
+            refresh();
+        }
+
+        private static JPanel centered(JComponent control) {
+            JPanel panel = new JPanel(new GridBagLayout());
+            panel.setOpaque(false);
+            panel.add(control);
+            return panel;
+        }
+
+        String value() {
+            switch (mode.getSelectedIndex()) {
+                case FIXED: return OcrLanguages.TAGS.get(fixed.getSelectedIndex());
+                case MIX: return OcrLanguages.MIXED;
+                case CUSTOM: return OcrLanguages.combination(languages[0].isSelected(),
+                        languages[1].isSelected(), languages[2].isSelected());
+                default: return OcrLanguages.AUTO;
+            }
+        }
+
+        void refresh() {
+            controls.show(options, Integer.toString(mode.getSelectedIndex()));
+            String title = "Windows 离线语言包";
+            String message = mode.getSelectedIndex() == FIXED ? "需安装指定语言的文字识别包。" : "跳过缺少的语言，至少需一种可用。";
+            if (probe != null) title = "正在检测本机语言包…";
+            else if (failed) title = "检测未完成，请重试";
+            else if (installed != null) {
+                StringJoiner names = new StringJoiner("、");
+                for (String tag : OcrLanguages.TAGS) if (installed.contains(tag)) names.add(OcrLanguages.label(tag));
+                title = names.length() == 0 ? "未检测到支持的语言包" : "已安装  " + names;
+            }
+            try {
+                String key = value();
+                if (installed != null) {
+                    List<String> wanted = OcrLanguages.tags(key);
+                    if (installed.containsAll(wanted)) message = "当前选择的语言均可用。";
+                    else if (Collections.disjoint(installed, wanted)) message = "所选语言不可用，请切换或安装语言包。";
+                    else message = "将跳过未安装的语言。";
+                }
+                if (mode.getSelectedIndex() == CUSTOM && OcrLanguages.MIXED.equals(key)
+                        && (installed == null || installed.containsAll(OcrLanguages.TAGS)))
+                    message = "全选后将保存为多语言混合。";
+            } catch (IllegalArgumentException incomplete) {
+                message = "请至少选两种语言，或切换到固定语言。";
+            }
+            status.setText(title);
+            detail.setText(message);
+            detail.setToolTipText(message);
+        }
+
+        void detect() {
+            if (probe != null) return;
+            check.setEnabled(false);
+            installed = null;
+            failed = false;
+            probe = new SwingWorker<List<String>, Void>() {
+                protected List<String> doInBackground() throws IOException {
+                    return OcrSession.installed();
+                }
+
+                protected void done() {
+                    if (probe != this || isCancelled()) return;
+                    probe = null;
+                    check.setEnabled(true);
+                    try {
+                        installed = get();
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        failed = true;
+                    } catch (java.util.concurrent.ExecutionException error) {
+                        failed = true;
+                    }
+                    refresh();
+                }
+            };
+            refresh();
+            worker.execute(probe);
+        }
+
+        @Override public void removeNotify() {
+            if (probe != null) {
+                probe.cancel(true);
+                probe = null;
+                check.setEnabled(true);
+                refresh();
+            }
+            super.removeNotify();
+        }
+    }
+
     JPanel recognition() {
         JPanel p = stack();
         opt(p, "启用离线 OCR", "开启后可在预览区识别图片或 PDF。", ocr = new Toggle(draft.ocr));
-        opt(p, "识别语言", "使用已安装的 Windows 语言包。", language = pick(Arrays.asList("zh-Hans-CN", "en-US", "de-DE").indexOf(draft.language), "简体中文", "English", "Deutsch"));
+        put(p, language = new OcrChoice(draft.language), 176);
+        note(p, "智能自动沿用旧结果。要更新单个文件，请在预览区重新识别。");
+        note(p, "其他模式只查对应语言组合的结果，切回原模式可继续使用。");
         opt(p, "每个 PDF 识别页数", "从第一页开始，每次只渲染一页。", pageCount = pick(idx(draft.pages, 1, 3, 5, 10), "前 1 页", "前 3 页", "前 5 页", "前 10 页"));
-        opt(p, "每次更新自动识别", "仅处理未缓存的图片及 PDF，单文件不超过 50 MB。", batch = pick(idx(draft.batch, 0, 2, 5, 10, 20), "仅手动", "最多 2 个", "最多 5 个", "最多 10 个", "最多 20 个"));
+        opt(p, "每次更新自动识别", "未缓存的图片或 PDF，单个限 50 MB。", batch = pick(idx(draft.batch, 0, 2, 5, 10, 20), "仅手动", "最多 2 个", "最多 5 个", "最多 10 个", "最多 20 个"));
         note(p, "在预览区点击“OCR 页码”可指定 PDF 页码或范围，每次最多 10 页。");
         opt(p, "识别失败记录", "查看本地失败原因，重试选中的文件或移除记录。", new Btn("查看与重试", 1, () -> LibraryTools.failures(this)));
         clearOcr = new Btn("清除 OCR 缓存", 0, this::removeCache);
         clearOcr.setEnabled(false);
         opt(p, "本地识别结果", "清除本库识别结果和失败记录，保留原件和索引。", clearOcr);
-        note(p, "本地压缩缓存最多 1,000 项或 200 万字，每项最多 18,000 字。关闭后不参与检索。");
+        note(p, "压缩缓存最多 1,000 项或 200 万字，每项最多 18,000 字。");
+        note(p, "关闭 OCR 后保留缓存，搜索时不再使用。");
         return p;
     }
 
@@ -730,7 +911,7 @@ public class DeskSettings extends DeskUI {
         draft.watch = watch.isSelected();
         draft.pdfJump = pdfJump.isSelected();
         draft.ocr = ocr.isSelected();
-        draft.language = new String[]{"zh-Hans-CN", "en-US", "de-DE"}[language.getSelectedIndex()];
+        draft.language = language.value();
         draft.pages = num(pageCount, 1, 3, 5, 10);
         draft.batch = num(batch, 0, 2, 5, 10, 20);
         draft.dark = theme.isSelected();

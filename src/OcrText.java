@@ -75,6 +75,16 @@ final class OcrText {
     }
 
     OcrText merge(OcrText newer, boolean protect) throws IOException {
+        return merge(newer, protect, false);
+    }
+
+    // Compatible auto-mode reads do not modify either record. A missing
+    // reading in one language must not hide a non-empty page from another.
+    OcrText overlay(OcrText newer) throws IOException {
+        return merge(newer, false, true);
+    }
+
+    private OcrText merge(OcrText newer, boolean protect, boolean visible) throws IOException {
         String[] parts = text.split("\f", -1);
         Map<Integer, String> byPage = new TreeMap<>();
         for (int i = 0; i < pages.length; i++) byPage.put(pages[i], parts[i]);
@@ -82,14 +92,19 @@ final class OcrText {
         // explicitly selected page cannot safely replace that entire record.
         if (byPage.containsKey(0) && newer.pages[0] != 0 && newer.covered >= covered && newer.covered > 0) {
             if (protect && newer.text.trim().isEmpty() && !text.trim().isEmpty()) throw empty();
-            byPage.remove(0);
+            if (!visible || !newer.text.trim().isEmpty()) byPage.remove(0);
         }
         String[] inserted = newer.text.split("\f", -1);
         for (int i = 0; i < newer.pages.length; i++) {
-            String previous = byPage.put(newer.pages[i], inserted[i]);
-            if (protect && previous != null && !previous.isEmpty() && inserted[i].isEmpty()) throw empty();
+            String previous = byPage.get(newer.pages[i]);
+            if (previous != null && !previous.trim().isEmpty() && inserted[i].trim().isEmpty()) {
+                if (protect) throw empty();
+                if (visible) continue;
+            }
+            byPage.put(newer.pages[i], inserted[i]);
         }
-        if (byPage.size() == 1 && byPage.containsKey(0)) return newer;
+        if (byPage.size() == 1 && byPage.containsKey(0))
+            return visible && newer.text.trim().isEmpty() && !text.trim().isEmpty() ? this : newer;
         String unknown = byPage.remove(0);
         int[] numbers = new int[byPage.size() + (unknown == null ? 0 : 1)];
         int index = 0;

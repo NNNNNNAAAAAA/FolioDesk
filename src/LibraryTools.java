@@ -216,6 +216,8 @@ final class LibraryTools extends DeskUI {
 
     private static final class Failures {
         final DeskSettings owner;
+        final String language = cfg.language;
+        final String mode = OcrLanguages.label(language);
         final JDialog box;
         final JList<OcrFailure> items = new JList<>();
         final JLabel message = label("正在读取本地记录…", 13, false, hint);
@@ -230,10 +232,10 @@ final class LibraryTools extends DeskUI {
                 @Override public void windowClosing(WindowEvent e) { leave(); }
             });
             bind((JComponent)box.getContentPane(), "ESCAPE", this::leave);
-            box.add(QueryPanel.heading("OCR 失败记录", "记录仅保存在本机。重试会按原来的页码处理选中文件。"), "North");
+            box.add(QueryPanel.heading("OCR 失败记录  ·  " + mode, "仅显示已保存模式的记录。重试时沿用原页码。"), "North");
             items.setBackground(paper);
             items.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
-            items.setFixedCellHeight(64);
+            items.setFixedCellHeight(64 + 2 * Math.max(0, cfg.scale));
             items.setCellRenderer((list, f, n, selected, focused) -> {
                 JPanel row = pane(0, 4);
                 row.setBorder(new EmptyBorder(9, 12, 9, 12));
@@ -253,7 +255,7 @@ final class LibraryTools extends DeskUI {
             footer.add(message, "North");
             JPanel buttons = row(5);
             buttons.add(retry = new Btn("重试所选", 2, this::retry));
-            buttons.add(clear = new Btn("清空记录", 0, this::clear));
+            buttons.add(clear = new Btn("清空当前模式", 0, this::clear));
             footer.add(buttons);
             footer.add(close = new Btn("关闭", 1, this::leave), "East");
             box.add(footer, "South");
@@ -285,7 +287,7 @@ final class LibraryTools extends DeskUI {
                     items.setListData(rows.toArray(new OcrFailure[0]));
                     if (!rows.isEmpty()) items.setSelectedIndex(0);
                     String text = !cfg.ocr ? "请先启用并保存离线 OCR 设置。" : rows.isEmpty()
-                            ? "目前没有失败记录。" : "共 " + rows.size() + " 条失败记录。";
+                            ? "当前模式没有可重试的记录。" : "共 " + rows.size() + " 条失败记录。";
                     message.setText(status.isEmpty() ? text : status + "    " + text);
                     enable(!rows.isEmpty());
                 });
@@ -295,11 +297,16 @@ final class LibraryTools extends DeskUI {
         }
 
         void clear() {
-            if (running || JOptionPane.showConfirmDialog(box, "清空失败记录？已识别文字和原文档会保留。",
+            if (busy || running || JOptionPane.showConfirmDialog(box, "清空“" + mode + "”的全部失败记录？\n其他模式的记录、已识别文字和原文档会保留。",
                     "清空失败记录", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return;
             enable(false);
+            stop = space = false;
             worker.execute(() -> {
-                try { clearOcrFailures(); load("记录已清空。"); }
+                try {
+                    OcrFailure.clearCurrent(language);
+                    load("已清空当前模式。");
+                    SwingUtilities.invokeLater(() -> { if (owner.box.isDisplayable()) owner.loadUsage(); });
+                }
                 catch (Exception e) { load("清空未完成。"); }
             });
         }

@@ -17,6 +17,10 @@
 !/test/FragmentSmoke.java
 !/test/WorkflowSmoke.java
 !/test/OcrSmoke.java
+!/test/OcrSettings17.java
+!/test/OcrFusion17.java
+!/test/OcrMultilingual17.java
+!/test/OcrSession17.java
 !/test/SearchSmoke.java
 !/test/IndexSmoke13.java
 !/test/WorkspaceSmoke.java

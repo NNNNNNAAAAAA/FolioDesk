@@ -83,6 +83,7 @@ final class VisualPage {
 
     /** Map individual UTF-16 ranges to measured source boxes, never to estimated string offsets. */
     static final class Lines {
+        String ocrLanguage = "";
         final StringBuilder text = new StringBuilder();
         private final ArrayList<Glyph> spans = new ArrayList<>();
         private static final class Glyph {

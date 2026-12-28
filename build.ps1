@@ -6,9 +6,11 @@ param(
     [switch]$Test,
     [switch]$TestOcr,
     [switch]$TestAll,
+    [switch]$TestMultilingual,
     [switch]$Start
 )
 $ErrorActionPreference = 'Stop'
+if ($TestMultilingual) { $TestAll = $true; $TestOcr = $true }
 $engine = (Resolve-Path -LiteralPath $DocFetcherHome).Path
 $out = Join-Path $PSScriptRoot 'build\classes'
 $java = Join-Path $engine 'jre\bin\java.exe'
@@ -24,7 +26,8 @@ $src = Join-Path $PSScriptRoot 'src'
 $tests = @('Smoke')
 if ($TestAll) {
     $tests += @('FragmentSmoke', 'IndexSmoke', 'WorkflowSmoke', 'OcrSmoke', 'SearchSmoke', 'IndexSmoke13', 'WorkspaceSmoke',
-        'IndexSmoke16', 'SearchSmoke16', 'PreviewSmoke', 'DeskSmoke16')
+        'IndexSmoke16', 'SearchSmoke16', 'PreviewSmoke', 'DeskSmoke16',
+        'OcrSettings17', 'OcrFusion17', 'OcrSession17', 'OcrMultilingual17')
 }
 elseif ($TestOcr) { $tests += 'OcrSmoke' }
 $files = @(Get-ChildItem -LiteralPath $src -Filter '*.java' -File | ForEach-Object { $_.FullName })
@@ -43,7 +46,10 @@ if ($Test -or $TestOcr -or $TestAll) {
         $scratch = Join-Path $PSScriptRoot ('build\checks-' + [guid]::NewGuid().ToString('N'))
         [void][IO.Directory]::CreateDirectory($scratch)
         foreach ($case in $tests) {
-            & $java '-Xmx768m' '-Xss2m' '-Dfile.encoding=UTF-8' '-Djava.library.path=lib' "-Duser.home=$scratch" "-Djava.io.tmpdir=$scratch" -cp "$out;lib/*;lang" $case $mode
+            $option = $mode
+            if ($TestMultilingual -and $case -eq 'OcrSettings17') { $option = 'probe' }
+            if ($TestMultilingual -and $case -eq 'OcrMultilingual17') { $option = 'full' }
+            & $java '-Xmx768m' '-Xss2m' '-Dfile.encoding=UTF-8' '-Djava.library.path=lib' "-Duser.home=$scratch" "-Djava.io.tmpdir=$scratch" -cp "$out;lib/*;lang" $case $option
             if ($LASTEXITCODE -ne 0) { throw "$case failed." }
             Write-Host "Passed $case"
         }

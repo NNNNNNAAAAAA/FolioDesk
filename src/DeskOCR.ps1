@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: EPL-1.0
-param([string]$Source,[string]$Language,[switch]$Boxes,[int]$InputBytes=0)
+param([string]$Source,[string]$Language,[switch]$Boxes,[int]$InputBytes=0,
+      [switch]$Session,[switch]$ListLanguages)
 $ErrorActionPreference='Stop'
-if (!$Source -and !$Boxes) {
+if (!$Source -and !$Boxes -and !$ListLanguages) {
  [Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
  $Source=[Console]::ReadLine()
 }
-if (!$Source -and !$Boxes) { throw 'No input image' }
+if (!$Source -and !$Boxes -and !$ListLanguages) { throw 'No input image' }
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null=[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]
@@ -19,8 +20,18 @@ function Wait-WinOperation($operation,[type]$type){
  $task=$awaiter.MakeGenericMethod($type).Invoke($null,@($operation))
  $task.GetAwaiter().GetResult()
 }
-$engine=[Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new($Language))
-if(!$engine){exit 21}
+if ($ListLanguages -or $Session) {
+ $available=@(foreach ($tag in 'zh-Hans-CN','en-US','de-DE') {
+  if ([Windows.Media.Ocr.OcrEngine]::IsLanguageSupported([Windows.Globalization.Language]::new($tag))) { $tag }
+ })
+ if ($ListLanguages) {
+  [Console]::WriteLine('LANG '+($available -join ','))
+  exit 0
+ }
+} else {
+ $engine=[Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new($Language))
+ if(!$engine){exit 21}
+}
 # Windows OCR sometimes drops a leading character or a line at an extreme
 # character size. Re-read only Chinese text, using one decoded bitmap at a time.
 function Invoke-FolioOcrPass($decoder,[double]$scale,$region=$null,[string]$filter='Linear',$cells=$null){
@@ -69,8 +80,8 @@ function Invoke-FolioOcrPass($decoder,[double]$scale,$region=$null,[string]$filt
  } finally { $bitmap.Dispose() }
 }
 
-# Normalize rectangles to the original page. Only the explicit preview mode
-# returns word boxes. Existing search caches contain text only.
+# Normalize rectangles to the original page. Coordinates stay in the local
+# pipe for preview and multilingual alignment. Search caches hold text only.
 function Get-FolioOcrLines($result,[double]$scale){
  $lines=@($result.Lines)
  if ($lines.Count -gt 128 -or [Math]::Abs([double]$result.Angle) -gt 15) { return }
@@ -499,9 +510,61 @@ function Write-FolioWordBoxes($words,$frame,[int]$index) {
  }
 }
 
-function Read-LocalImage($stream){
- $decoder=Wait-WinOperation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
- if (!$decoder.PixelWidth -or !$decoder.PixelHeight -or [long]$decoder.PixelWidth * $decoder.PixelHeight -gt 80000000) { exit 22 }
+$splitRadicals='[\u4ebb\u8ba0\u6c35\u7e9f\u624c\u5202\u9485\u793b\u5fc4\u8864\u9963\u51ab\u72ad]'
+# A short Chinese label can break into radicals or lose glyphs just before a
+# Latin field. Only inspect the damaged prefix, never the number/amount after
+# it. The two agreeing reads must cover the old span at different scales.
+function Get-FolioMixedLabel($decoder,$row,[double]$scale,$timer,[int]$until) {
+ $words=$row.Words
+ if ($words.Count -lt 4 -or $words.Count -gt 100 -or
+     [Math]::Abs([double]$row.Frame.Angle) -gt 0.3 -or $row.Pixels -lt 18 -or $row.Pixels -gt 78) { return }
+ $lead=0; $old=''; $gap=0.0; $end=0.0
+ while ($lead -lt $words.Count -and $lead -le 12) {
+  $word=$words[$lead]
+  if ($word.Text -match '^[A-Za-z]{2}') { break }
+  if ($word.Text -notmatch '^[\u3400-\u4dbf\u4e00-\u9fff/]+$') { return }
+  if ($lead) { $gap=[Math]::Max($gap,$word.BoundingRect.X-$end) }
+  $old+=$word.Text
+  $end=[double]$word.BoundingRect.X+$word.BoundingRect.Width
+  $lead++
+ }
+ if ($lead -lt 3 -or $lead -gt 12 -or $lead -ge $words.Count -or $old.Length -gt 12) { return }
+ $broken=$old -match $splitRadicals
+ $skipped=$gap -gt 1.15*$row.Pixels -and $old -match '^[\u3400-\u9fff]+/[\u3400-\u9fff]+$'
+ if (!$broken -and !$skipped) { return }
+ $x=[double]$words[0].BoundingRect.X
+ $next=[double]$words[$lead].BoundingRect.X
+ if ($next -le $end -or $next-$end -gt 1.3*$row.Pixels -or $end-$x -gt 650) { return }
+ $margin=[Math]::Min(15.0/$scale,$row.Height*0.35)
+ $region=[pscustomobject]@{X=[Math]::Max(0.0,$row.Left-$margin);Y=[Math]::Max(0.0,$row.Top-$margin)
+      EndX=($end+$next)/(2*$scale);EndY=$row.Bottom+$margin}
+ $seen=@{}
+ foreach ($factor in 0.68,0.84,1.50) {
+  if ($timer.ElapsedMilliseconds -gt $until) { return }
+  $probe=Invoke-FolioOcrPass $decoder ($scale*$factor) $region 'Cubic'
+  $lines=@(Get-FolioOcrLines $probe ($scale*$factor))
+  if ($lines.Count -ne 1 -or @($probe.Lines).Count -ne 1) { continue }
+  $candidate=$lines[0]; $key=$candidate.Key
+  if ($key -notmatch '^[\u3400-\u4dbf\u4e00-\u9fff]{2,14}$' -or
+      [Math]::Abs($candidate.Left-$row.Left) -gt $row.Height*0.30 -or
+      [Math]::Abs($candidate.Right-$end/$scale) -gt $row.Height*0.30 -or
+      [Math]::Abs($candidate.Top-$row.Top) -gt $row.Height*0.35 -or
+      [Math]::Abs($candidate.Bottom-$row.Bottom) -gt $row.Height*0.35) { continue }
+  if ($broken) {
+   # Exactly one split character rejoins. All other characters must agree.
+   if ($key.Length -ne $old.Length-1) { continue }
+   $j=0
+   while ($j -lt $key.Length -and $key[$j] -ceq $old[$j]) { $j++ }
+   if ($j -ge $key.Length -or $old.Substring($j,2) -notmatch $splitRadicals -or
+       $key -match $splitRadicals -or $old.Substring($j+2) -cne $key.Substring($j+1)) { continue }
+  } elseif ($key.Length -le $old.Length -or $key.Length -gt $old.Length+3 -or
+            $key[0] -cne $old[0] -or $key[-1] -cne $old[-1]) { continue }
+  if ($seen.ContainsKey($key)) { return [pscustomobject]@{Row=$candidate;Skip=$lead} }
+  $seen[$key]=$true
+ }
+}
+
+function Read-FolioLanguage($decoder){
  $max=[Math]::Min(2300,[int][Windows.Media.Ocr.OcrEngine]::MaxImageDimension)
 
  $limit=$max/[Math]::Max($decoder.PixelWidth,$decoder.PixelHeight)
@@ -515,7 +578,10 @@ function Read-LocalImage($stream){
   } catch { }
  }
  $original=@(foreach($line in $first.Lines){$line.Text})
- $layout=@(foreach ($line in $first.Lines) { [pscustomobject]@{Raw=$line.Text; Words=@($line.Words); Frame=$first} })
+ $layout=@(for ($n=0; $n -lt $first.Lines.Count; $n++) {
+  $line=$first.Lines[$n]
+  [pscustomobject]@{Raw=$line.Text; Words=@($line.Words); Frame=$first; BaseIndex=$n}
+ })
  $outputLines=$original
  if ($Language -like 'zh-*' -and $original.Count -gt 0 -and !$retry) {
   try {
@@ -558,26 +624,79 @@ function Read-LocalImage($stream){
    $outputLines=$original
   }
  }
- if ($Boxes) {
+ if ($Boxes -or $Session) {
   $count=0
+  $checks=0
+  $baseRows=$null
+  # Allow up to four bounded label checks to finish on a busy machine.
+  # Only suspect mixed labels pay this cost. The page deadline still applies.
+  $until=[Math]::Min(9000,[int]$timer.ElapsedMilliseconds+2600)
   for ($i=0; $i -lt $layout.Count; $i++) {
-   $count+=$layout[$i].Words.Count
+   $words=$layout[$i].Words
+   $fix=$null
+   if ($Session -and $Language -eq 'zh-Hans-CN' -and !$retry -and
+       $layout.Count -le 64 -and $checks -lt 4 -and $timer.ElapsedMilliseconds -lt $until -and
+       [object]::ReferenceEquals($layout[$i].Frame,$first) -and
+       ($layout[$i].Raw -match $splitRadicals -or $layout[$i].Raw.Contains('/'))) {
+    $checks++
+    try {
+     if ($null -eq $baseRows) { $baseRows=@(Get-FolioOcrLines $first $scale) }
+     if ($baseRows.Count -eq $first.Lines.Count -and $null -ne $layout[$i].BaseIndex) {
+      $row=$baseRows[$layout[$i].BaseIndex]
+      if ($row.Raw -ceq $layout[$i].Raw) { $fix=Get-FolioMixedLabel $decoder $row $scale $timer $until }
+     }
+    } catch { $fix=$null }
+   }
+   if ($fix) {
+    $count+=$fix.Row.Words.Count
+    Write-FolioWordBoxes $fix.Row.Words $fix.Row.Frame $i
+    $words=$words[$fix.Skip..($words.Count-1)]
+   }
+   $count+=$words.Count
    if ($count -gt 5000) { exit 23 }
-   Write-FolioWordBoxes $layout[$i].Words $layout[$i].Frame $i
+   Write-FolioWordBoxes $words $layout[$i].Frame $i
   }
   return
  }
  foreach ($text in $outputLines) { [Console]::WriteLine($text) }
 }
+
+function Read-LocalImage($stream) {
+ $decoder=Wait-WinOperation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+ if (!$decoder.PixelWidth -or !$decoder.PixelHeight -or [long]$decoder.PixelWidth * $decoder.PixelHeight -gt 80000000) { exit 22 }
+ if (!$Session) { Read-FolioLanguage $decoder; return }
+ # A single page, decoder and PowerShell process. The caller only requests
+ # another language after inspecting the previous result. EOF cancels work.
+ [Console]::WriteLine('LANG '+($available -join ','))
+ $done=@()
+ while ($done.Count -lt 3) {
+  $Language=[Console]::ReadLine()
+  if (!$Language) { return }
+  if ($available -cnotcontains $Language -or $done -ccontains $Language) { exit 21 }
+  $done+=$Language
+  $engine=[Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new($Language))
+  if (!$engine) { exit 21 }
+  try { Read-FolioLanguage $decoder } finally { $engine=$null }
+  [Console]::WriteLine('END')
+ }
+}
+
 if ($Boxes) {
  # Keep the selected page in memory. Paths, recognized content and word
  # coordinates are not written to a file or passed as command-line arguments.
- if ($InputBytes -lt 0 -or $InputBytes -gt 16MB) { exit 22 }
+ if ($InputBytes -lt 0 -or $InputBytes -gt 16MB -or ($Session -and !$InputBytes)) { exit 22 }
  $memory=[System.IO.MemoryStream]::new($InputBytes)
  try {
   $inputStream=[Console]::OpenStandardInput()
   $buffer=New-Object byte[] 32768
-  while (($n=$inputStream.Read($buffer,0,$buffer.Length)) -gt 0) {
+  while ($true) {
+   $want=$buffer.Length
+   if ($Session) {
+    $want=[Math]::Min($want,[int]($InputBytes-$memory.Length))
+    if (!$want) { break }
+   }
+   $n=$inputStream.Read($buffer,0,$want)
+   if (!$n) { break }
    if ($memory.Length+$n -gt 16MB -or ($InputBytes -and $memory.Length+$n -gt $InputBytes)) { exit 22 }
    $memory.Write($buffer,0,$n)
   }

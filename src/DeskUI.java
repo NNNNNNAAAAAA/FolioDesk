@@ -1491,7 +1491,8 @@ public class DeskUI extends DeskLibrary {
         begin("正在本机识别  " + h.name);
         worker.submit(()->{
             try {
-                String text = recognize(new File(h.path), pages);
+                OcrSession.Report report = new OcrSession.Report();
+                String text = recognize(new File(h.path), pages, report);
                 indexSize = LibraryStatus.used();
                 invokeLater(()->{
                     if (!text.isEmpty() || h.ocrMatch) {
@@ -1503,7 +1504,7 @@ public class DeskUI extends DeskLibrary {
                         h.source = "OCR";
                         results.repaint();
                     }
-                    done(text.isEmpty() ? "未识别到文字" : "OCR 已完成，可用连续词组检索");
+                    done(report.status(text));
                     preview(selected);
                 });
             } catch (Throwable e) {

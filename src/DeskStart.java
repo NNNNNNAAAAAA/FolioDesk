@@ -55,7 +55,7 @@ public class DeskStart extends EngineBridge {
         String family = "Microsoft YaHei UI";
         String include = "";
         String exclude = COMMON_EXCLUDES;
-        String language = "zh-Hans-CN";
+        String language = OcrLanguages.AUTO;
         Pattern allow;
         Pattern deny;
 
@@ -123,7 +123,8 @@ public class DeskStart extends EngineBridge {
             pdfJump = Boolean.parseBoolean(get("pdfJump", "true"));
             include = get("include", "");
             exclude = get("exclude", p.isEmpty() ? COMMON_EXCLUDES : "");
-            language = get("language", "zh-Hans-CN");
+            // Before 1.7 an omitted language meant Simplified Chinese.
+            language = OcrLanguages.normalize(get("language", p.isEmpty() ? OcrLanguages.AUTO : OcrLanguages.ZH));
             family = get("family", "Microsoft YaHei UI");
             store = get("store", "").isEmpty() ? home : new File(get("store", home.toString()));
             dirs.clear();
@@ -194,6 +195,7 @@ public class DeskStart extends EngineBridge {
 
         void save() throws Exception {
             phrase = searchMode != ADVANCED;
+            language = OcrLanguages.normalize(language);
             p.setProperty("useJournal", Boolean.toString(useJournal));
             p.setProperty("adaptiveIndex", Boolean.toString(adaptiveIndex));
             p.setProperty("compactIndex", Boolean.toString(compactIndex));

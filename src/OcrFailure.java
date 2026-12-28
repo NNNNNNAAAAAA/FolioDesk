@@ -48,8 +48,15 @@ final class OcrFailure {
 
     static List<OcrFailure> list() {
         List<OcrFailure> visible = new ArrayList<>();
-        if (DeskLibrary.cfg.ocr) for (OcrFailure item : history)
-            if (item.language.equals(DeskLibrary.cfg.language) && DeskLibrary.valid(item.file.getPath())) visible.add(item);
+        if (DeskLibrary.cfg.ocr) for (OcrFailure item : history) {
+            if (!item.language.equals(DeskLibrary.cfg.language)) continue;
+            try {
+                if (DeskLibrary.valid(item.file.getPath()) && DeskLibrary.canRead(item.file)
+                        && item.version(item.file)) visible.add(item);
+            } catch (IOException | InvalidPathException | SecurityException ignored) {
+                // An unavailable document is not a retry candidate.
+            }
+        }
         return Collections.unmodifiableList(visible);
     }
 
@@ -65,6 +72,17 @@ final class OcrFailure {
         validatePath();
         Files.deleteIfExists(file());
         history = Collections.emptyList();
+    }
+
+    // Bind the action to the saved mode shown when the dialog was opened.
+    // Publish the in-memory change only after the remaining records are safe.
+    static void clearCurrent(String language) throws IOException {
+        if (!DeskLibrary.cfg.ocr || !DeskLibrary.cfg.language.equals(language))
+            throw new IOException("识别模式已更改，请重新打开失败记录。");
+        List<OcrFailure> keep = new ArrayList<>(history);
+        if (!keep.removeIf(item -> language.equals(item.language))) return;
+        write(keep);
+        history = Collections.unmodifiableList(keep);
     }
 
     static void read() {
@@ -83,12 +101,13 @@ final class OcrFailure {
                 long modified = in.readLong(), bytes = in.readLong(), time = in.readLong();
                 String reason = in.readUTF();
                 if (reason.length() > 128 || !lang.matches("[A-Za-z0-9-]{2,40}") || !DeskLibrary.imageFile(f.getName())
-                        || !DeskLibrary.valid(f.getPath()) || time <= 0 || time > System.currentTimeMillis()) continue;
+                        || !f.isAbsolute() || time <= 0 || time > System.currentTimeMillis()) continue;
                 try {
                     OcrPages request = OcrPages.parse(f, pages, prefix);
-                    OcrFailure item = new OcrFailure(f, request, lang, modified, bytes, time, reason);
-                    if (DeskLibrary.canRead(f) && item.version(f)) records.add(item);
-                } catch (IOException ignored) { /* unavailable or obsolete file */ }
+                    // Keep other modes even if their directory is currently offline or excluded.
+                    // Check scope and revision before display or retry, not while reading metadata.
+                    records.add(new OcrFailure(f, request, lang, modified, bytes, time, reason));
+                } catch (IOException ignored) { /* invalid page specification */ }
             }
             if (in.read() < 0) history = Collections.unmodifiableList(records);
         } catch (IOException | InvalidPathException ignored) {
@@ -117,8 +136,9 @@ final class OcrFailure {
                     out.writeUTF(item.reason);
                 }
             }
-            DeskLibrary.check();
             if (Files.size(tmp) > 2 * DeskStart.MB) throw new IOException("OCR 失败记录超过保护值");
+            DeskLibrary.guard();
+            DeskLibrary.check();
             Files.move(tmp, file(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } finally { Files.deleteIfExists(tmp); }
     }
