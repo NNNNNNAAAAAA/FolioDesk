@@ -44,6 +44,7 @@
 !/test/OcrSmoke26.java
 !/test/SearchSmoke27.java
 !/test/PreviewSmoke28.java
+!/test/ParserSmoke281.java
 !/test/Acceptance.java
 !/test/AcceptanceCorpus.java
 !/test/acceptance.ps1

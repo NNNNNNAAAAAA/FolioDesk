@@ -31,7 +31,7 @@ final class IndexDelta extends DeskLibrary {
         final File file;
         final Object folder, old;
         final BasicFileAttributes stamp;
-        Object staged;
+        Object staged, recovered;
         IndexReuse.Stamp before;
 
         Edit(File file, Object folder, Object old, BasicFileAttributes stamp) {
@@ -149,6 +149,46 @@ final class IndexDelta extends DeskLibrary {
         } finally { lock.unlock(); }
     }
 
+    // The engine compares timestamps even on failed documents. Recover only
+    // failed records, through the same checked UID + journal commit as a delta.
+    // Avoid re-indexing healthy workbooks or touching a source timestamp.
+    static void repairParsers(File root, Object item) throws Exception {
+        java.lang.reflect.Method errors = cls(M + "TreeNode").getMethod("hasErrors");
+        java.lang.reflect.Method uid = cls(M + "Document").getMethod("getUniqueId");
+        Batch batch = new Batch(root, item);
+        int characters = 0;
+        for (Object doc : (List<?>)call(call(item, "getRootFolder"), "getDocumentsDeep")) {
+            check();
+            if (!(Boolean)errors.invoke(doc)) continue;
+            String id = uid.invoke(doc).toString();
+            if (!id.startsWith("file://")) continue;
+            File file = new File(id.substring(7));
+            if (!file.toPath().startsWith(root.toPath()) || !valid(file.getPath())) continue;
+            try {
+                if (!canRead(file) || (long)call(doc, "getLastModified") != file.lastModified()) continue;
+                BasicFileAttributes stamp = Files.readAttributes(file.toPath(), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                if (!stamp.isRegularFile() || stamp.isOther() || stamp.isSymbolicLink()) continue;
+                Object parsed = OfficeRecovery.fallback(file, true);
+                if (parsed == null) continue;
+                Object parent = parent(item, root.toPath().relativize(file.toPath()));
+                if (parent == null || call(parent, "getDocument", file.getName()) != doc) continue;
+                Edit edit = new Edit(file, parent, doc, stamp);
+                edit.recovered = parsed;
+                batch.edits.add(edit);
+                characters += ((CharSequence)call(parsed, "getContent")).length();
+            } catch (IOException changed) {
+                check();
+                continue; // An inaccessible file must keep its original error.
+            }
+            if (batch.edits.size() >= MAX_FILES || characters > MB) {
+                batch.execute();
+                batch = new Batch(root, item);
+                characters = 0;
+            }
+        }
+        if (!batch.edits.isEmpty()) batch.execute();
+    }
+
     private static final class Batch {
         final File root, tree;
         final Object item;
@@ -179,7 +219,8 @@ final class IndexDelta extends DeskLibrary {
                 solid.add(file);
                 return true;
             }
-            if (expectedFailure != null && (old != expectedFailure || !(Boolean)call(old, "hasErrors"))) return false;
+            if (expectedFailure != null && (old != expectedFailure || (!(Boolean)call(old, "hasErrors") &&
+                    !FormatSupport.workbookFailure(item, file)))) return false;
             if (old != null && call(old, "getHtmlFolder") != null) return false;
             BasicFileAttributes a = null;
             if (!Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) {
@@ -192,7 +233,16 @@ final class IndexDelta extends DeskLibrary {
             }
             if (!cfg.accepts(file.getPath())) return expectedFailure == null && old == null;
             Edit edit = new Edit(file, folder, old, a);
-            if (expectedFailure == null && a != null && !FormatSupport.supported(file)
+            // A failed manual retry must not replace the selected document with
+            // another placeholder. Validate before opening a live writer.
+            if (expectedFailure != null && FormatSupport.workbook(file)) {
+                try (Reader text = WorkbookReader.open(file, () -> stop)) {
+                    char[] block = new char[16384];
+                    while (text.read(block) != -1) check();
+                }
+                if (!edit.current()) return false;
+            }
+            if (expectedFailure == null && a != null && !FormatSupport.supported(file) && !FormatSupport.workbook(file)
                     && (old == null || !(Boolean)call(old, "hasErrors"))) {
                 edit.before = IndexReuse.read(file, a);
                 if (edit.current() && IndexReuse.known(file, edit.before, old)) return true;
@@ -228,8 +278,14 @@ final class IndexDelta extends DeskLibrary {
                     if (!edit.current() || (Boolean)call(settings, "isArchive", edit.file.getName()) ||
                             (Boolean)call(visitor, "skip", asFile.newInstance(edit.file, detector))) return false;
                     edit.staged = edit.detached();
-                    if (!(Boolean)call(visitor, "index", edit.staged, edit.file, true) ||
-                            (Boolean)call(edit.staged, "hasErrors")) return false;
+                    Object parsed = edit.recovered;
+                    if (parsed == null && (!(Boolean)call(visitor, "index", edit.staged, edit.file, true)
+                            || (Boolean)call(edit.staged, "hasErrors"))) {
+                        parsed = OfficeRecovery.fallback(edit.file, false);
+                        if (parsed == null) return false;
+                        edit.staged = edit.detached();
+                    }
+                    if (parsed != null) call(output, "add", edit.staged, edit.file, parsed);
                     check();
                     if (staged.ramBytesUsed() > 16 * MB) return false;
                 }
@@ -309,7 +365,8 @@ final class IndexDelta extends DeskLibrary {
             List<File> changed = new ArrayList<>();
             for (Edit edit : edits) changed.add(edit.file);
             changed.addAll(solid);
-            solidIndexed = FormatSupport.refresh(item, changed);
+            // Legacy errors are promoted together by the full pass immediately afterwards.
+            if (edits.get(0).recovered == null) solidIndexed = FormatSupport.refresh(item, changed);
             for (Edit edit : edits)
                 IndexReuse.remember(edit.file, edit.before, edit.stamp, edit.staged);
             return true;
@@ -343,7 +400,8 @@ final class IndexDelta extends DeskLibrary {
                     batches.put(root, batch);
                 }
                 if (!batch.add(file, requiredFailure)) return false;
-                if (file.length() > MAX_INPUT - size) return false;
+                long max = files.size() == 1 && FormatSupport.workbook(file) ? WorkbookReader.MAX_FILE : MAX_INPUT;
+                if (file.length() > max - size) return false;
                 size += file.length();
             }
         } catch (IOException uncertain) {
@@ -352,6 +410,8 @@ final class IndexDelta extends DeskLibrary {
         }
         files.clear();
         for (Batch batch : batches.values()) {
+            boolean sheets = batch.edits.stream().anyMatch(e -> FormatSupport.workbook(e.file));
+            int oldFailures = sheets ? FormatSupport.workbookFailures(batch.item, null, () -> stop) : 0;
             if (!batch.execute()) {
                 rootsDone = indexedFiles = 0;
                 return false;
@@ -362,6 +422,8 @@ final class IndexDelta extends DeskLibrary {
                 if (edit.old != null && indexWarnings > 0 && (Boolean)call(edit.old, "hasErrors"))
                     indexWarnings--;
             }
+            if (sheets) indexWarnings = Math.max(0, indexWarnings +
+                    FormatSupport.workbookFailures(batch.item, null, () -> stop) - oldFailures);
             files.addAll(batch.solid);
             indexed.addAll(batch.solidIndexed);
             rootsDone++;

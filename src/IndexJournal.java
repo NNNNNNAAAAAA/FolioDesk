@@ -79,8 +79,8 @@ final class IndexJournal extends DeskLibrary {
             data.writeUTF(cfg.include);
             data.writeUTF(cfg.exclude);
             data.writeBoolean(cfg.archives);
-            // 2.8 expands the set of archive formats. Reconcile older USN cursors before replaying.
-            data.writeInt(28);
+            // Reconcile owner-file exclusions and old parser failures before USN replay.
+            data.writeInt(281);
             data.writeInt(cfg.dirs.size());
             require(active.size() == cfg.dirs.size());
             for (File root : cfg.dirs) {

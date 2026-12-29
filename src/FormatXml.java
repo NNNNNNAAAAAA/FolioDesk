@@ -9,7 +9,7 @@ import org.xml.sax.helpers.DefaultHandler;
 
 /** Extract visible text from package XML. Never follow external resources or relationships. */
 final class FormatXml extends DefaultHandler {
-    enum Kind { OFD, OFFICE, MIND, UOF }
+    enum Kind { OFD, OFFICE, WORD, MIND, UOF }
 
     private final Kind kind;
     private final FormatDocuments out;
@@ -98,6 +98,12 @@ final class FormatXml extends DefaultHandler {
                         capture = depth;
                     }
                     break;
+                case WORD:
+                    if (depth == 1 && (!"document".equals(name) ||
+                            !("http://schemas.openxmlformats.org/wordprocessingml/2006/main".equals(uri) ||
+                              "http://purl.oclc.org/ooxml/wordprocessingml/main".equals(uri))))
+                        throw new IOException("Word 正文不完整");
+                    // Fall through: both readers accept the same text and paragraph elements.
                 case OFFICE:
                     if ("t".equals(name)) capture = depth;
                     else if ("br".equals(name)) out.line();
@@ -131,7 +137,7 @@ final class FormatXml extends DefaultHandler {
     @Override public void endElement(String uri, String name, String qname) throws SAXException {
         try {
             if (capture == depth) capture = 0;
-            if (kind == Kind.OFFICE && ("p".equals(name) || "tc".equals(name))
+            if ((kind == Kind.OFFICE || kind == Kind.WORD) && ("p".equals(name) || "tc".equals(name))
                     || kind == Kind.MIND && capture == 0
                     || kind == Kind.UOF && ("p".equals(name) || "table-cell".equals(name)
                             || name.contains("段落") || name.contains("单元格"))) out.line();

@@ -200,7 +200,7 @@ final class ResourcePanel extends DeskUI {
     static void failures() {
         if (busy || settings || querying) return;
         JDialog d = QueryPanel.dialog(frame, "解析失败与重试", 780, 518);
-        d.add(QueryPanel.heading("解析失败与重试", "只读取索引中的错误记录。选择一份 32 MiB 以内的文件单独重试，原件保持不变。"), "North");
+        d.add(QueryPanel.heading("解析失败与重试", "单独重试不会修改原件。XLSX 文件上限 64 MiB，其他文件上限 32 MiB。"), "North");
         AtomicBoolean closed = new AtomicBoolean();
         JList<IndexFailures.Entry> rows = new JList<>();
         rows.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
@@ -217,7 +217,7 @@ final class ResourcePanel extends DeskUI {
             heading.add(label(entry.reason, 12, false, hint), "East");
             row.add(heading, "North");
             row.add(label(entry.file.getPath(), 12, false, hint));
-            row.setToolTipText(" " + entry.file.getPath());
+            row.setToolTipText(" " + entry.reason + "  ·  " + entry.file.getPath());
             return row;
         });
         d.add(scroll(rows));

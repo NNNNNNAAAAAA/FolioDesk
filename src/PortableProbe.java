@@ -13,7 +13,7 @@ public final class PortableProbe {
                 "IndexReuse", "PreviewMatch", "RichSlides", "FormatSupport", "FormatArchive", "FormatDocuments", "FormatXml", "FormatBinary", "FormatOfd", "FormatWorkbook",
                 "OcrBackground", "OcrQueue", "OcrQueuePanel", "SearchVariants",
                 "DeskTabs", "DeskActions", "QuickSearch", "ResultFiles", "ResourcePanel", "FilterPresets", "FolderRequests",
-                "IndexTextCache", "IndexJournal", "IndexResources", "IndexFailures", "IndexCompression",
+                "IndexTextCache", "IndexJournal", "IndexResources", "IndexFailures", "IndexCompression", "WorkbookReader", "OfficeRecovery",
                 "SearchReport", "SearchCandidates", "SearchRank", "SearchPinyin", "SearchFuzzy", "SearchGroups",
                 "PreviewCenter", "PreviewSurface", "PreviewPipe", "VisualPage", "DocumentRenderer",
                 "RichOffice", "RichWorkbook", "RichDocument", "ViewOcr",

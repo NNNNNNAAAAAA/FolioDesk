@@ -76,6 +76,7 @@ final class FolderMonitor implements AutoCloseable {
     }
 
     synchronized void changed(File file, long now) {
+        if (DeskStart.Config.officeOwner(file.getName())) return;
         if (!reconcile) {
             String previous = pending.put(file, file.getPath());
             if (pending.size() > IndexDelta.MAX_FILES || (previous != null && !previous.equals(file.getPath()))) {

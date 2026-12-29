@@ -66,6 +66,16 @@ public class DeskStart extends EngineBridge {
         Pattern allow;
         Pattern deny;
 
+        // Office owner files carry a user name, not document text. Restrict the
+        // rule to the base name and Office suffixes; do not hide parent folders.
+        static final String OFFICE_OWNER = "(?i)~\\$[^/\\\\]+\\.(?:doc[xm]?|dot[xm]?|xls[bxm]?|xlt[xm]?|ppt[xm]?|pps[xm]?|pot[xm]?)";
+        private static final Pattern OWNER = Pattern.compile(OFFICE_OWNER);
+
+        static boolean officeOwner(String path) {
+            int start = 1 + Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+            return path.startsWith("~$", start) && OWNER.matcher(path).region(start, path.length()).matches();
+        }
+
         Config() {
         }
 
@@ -174,7 +184,7 @@ public class DeskStart extends EngineBridge {
         }
 
         boolean accepts(String path) {
-            return !blocked(path) && (allow == null || allow.matcher(path).matches());
+            return !officeOwner(path) && !blocked(path) && (allow == null || allow.matcher(path).matches());
         }
 
         boolean scoped(File f) {

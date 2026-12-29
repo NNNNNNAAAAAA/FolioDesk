@@ -100,6 +100,7 @@ public class DeskLibrary extends DeskStart {
         call(cls("net.sourceforge.docfetcher.util.AppUtil$Const"), "autoInit");
         call(constant("net.sourceforge.docfetcher.enums.SettingsConf$Int", "LuceneAnalyzer"), "set", cfg.analyzer);
         call(cls(M + "IndexRegistry"), "resetAnalyzer");
+        OfficeRecovery.configure();
         Class<?> c = cls(M + "Cancelable");
         cancel = Proxy.newProxyInstance(c.getClassLoader(), new Class[]{c}, (p,m,a) -> {
             if ("isCanceled".equals(m.getName())) {
@@ -247,6 +248,7 @@ public class DeskLibrary extends DeskStart {
         // RAR and 7z stay excluded even when archive search is on. The
         // bounded FormatSupport pass adds only the physical archive UID.
         rules.add(0, rule(FormatSupport.archiveExclusion(), "EXCLUDE", "FILENAME"));
+        rules.add(0, rule(Config.OFFICE_OWNER, "EXCLUDE", "FILENAME"));
         if (cfg.allow != null) rules.add(0, rule("(?iu)(?!" + cfg.allow.pattern() + "$).*", "EXCLUDE", "FILENAME"));
         if (cfg.deny != null) rules.add(0, rule("(?iu).*" + cfg.deny.pattern() + ".*", "EXCLUDE", "PATH"));
         call(x, "setPatternActions", rules);
@@ -293,6 +295,7 @@ public class DeskLibrary extends DeskStart {
             lock.unlock();
         }
         check();
+        IndexDelta.repairParsers(root, index);
         FormatSupport.refresh(index, null);
         check();
         indexedFiles += count(index);
@@ -392,6 +395,7 @@ public class DeskLibrary extends DeskStart {
         }
         if (cfg.archives) for (Object ix : active.values())
             FormatSupport.archivePaths(ix, paths, () -> stop);
+        for (Object ix : active.values()) warnings += FormatSupport.workbookFailures(ix, null, () -> stop);
         indexWarnings = warnings;
         return paths;
     }

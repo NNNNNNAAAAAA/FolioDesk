@@ -31,7 +31,7 @@ final class IndexSchedule {
     }
 
     private static String scope(DeskStart.Config config) {
-        String rules = "2.8\n" + config.analyzer + "\n" + config.archives + "\u0000" + config.include
+        String rules = "2.8.1\n" + config.analyzer + "\n" + config.archives + "\u0000" + config.include
                 + "\u0000" + config.exclude + "\u0000" + config.roots();
         try {
             return Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256")

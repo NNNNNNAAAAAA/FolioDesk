@@ -119,7 +119,7 @@ foreach ($path in @('build.ps1','README.md','docs\search.png','THIRD_PARTY.md','
     'docs\formats.md','docs\sharing.md','test\SearchSmoke24.java','test\OcrBackground21.java',
     'test\FormatSmoke22.java','test\PreviewSmoke23.java','test\ShareSmoke24.java',
     'docs\preview.md','docs\ocr.md',
-    'test\ScheduleSmoke28.java','test\ArchiveSmoke25.java','test\OcrSmoke26.java','test\SearchSmoke27.java','test\PreviewSmoke28.java',
+    'test\ScheduleSmoke28.java','test\ArchiveSmoke25.java','test\OcrSmoke26.java','test\SearchSmoke27.java','test\PreviewSmoke28.java','test\ParserSmoke281.java',
     'test\Acceptance.java', 'test\AcceptanceCorpus.java', 'test\acceptance.ps1',
     'packaging\Portable.cs','packaging\VERSION','packaging\START.txt','packaging\release.ps1','packaging\RELEASE.md')) {
     Copy-Item -LiteralPath (Join-Path $root $path) -Destination (Join-Path $source $path)

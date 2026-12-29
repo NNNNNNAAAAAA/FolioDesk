@@ -25,6 +25,7 @@ final class FormatSupport extends DeskLibrary {
     private static final String FILENAME = "FilenameParser";
     private static final String STAMP = "folio_format";
     private static final String SOLID = "folio_solid";
+    private static final String BOOK_ERROR = "folio_book_error";
     private static final Set<String> TYPES = new LinkedHashSet<>(Arrays.asList(
             "ofd", "wps", "wpt", "et", "ett", "dps", "dpt",
             "xmind", "mm", "uot", "uos", "uop", "uof", "zip", "rar", "7z"));
@@ -67,6 +68,45 @@ final class FormatSupport extends DeskLibrary {
         return TYPES.contains(type) && (!isArchive(type) || cfg != null && cfg.archives);
     }
 
+    static boolean workbook(File file) { return "xlsx".equals(extension(file.getName())); }
+
+    static boolean workbookFailure(Object item, File file) throws Exception {
+        if (!workbook(file)) return false;
+        try (Directory live = (Directory)call(item, "getLuceneDir");
+             DirectoryReader reader = DirectoryReader.open(live)) {
+            BooleanQuery.Builder query = new BooleanQuery.Builder();
+            query.add(new TermQuery(new Term("uid", uid(file))), BooleanClause.Occur.MUST);
+            query.add(new TermQuery(new Term(BOOK_ERROR, "1")), BooleanClause.Occur.MUST);
+            return new IndexSearcher(reader).count(query.build()) == 1;
+        }
+    }
+
+    /** XLSX uses the engine's filename record, including on an unsuccessful
+     * second pass. Keep its failure searchable without a second file index. */
+    static int workbookFailures(Object item, Collection<File> files, BooleanSupplier cancel) throws Exception {
+        File root = (File)call(item, "getCanonicalRootFile");
+        int count = 0;
+        try (Directory live = (Directory)call(item, "getLuceneDir");
+             DirectoryReader reader = DirectoryReader.open(live)) {
+            PostingsEnum ids = MultiFields.getTermDocsEnum(reader, BOOK_ERROR, new BytesRef("1"), PostingsEnum.NONE);
+            if (ids == null) return 0;
+            Bits present = MultiFields.getLiveDocs(reader);
+            for (int id = ids.nextDoc(); id != DocIdSetIterator.NO_MORE_DOCS; id = ids.nextDoc()) {
+                if (cancel != null && cancel.getAsBoolean()) throw new java.util.concurrent.CancellationException();
+                if (present != null && !present.get(id)) continue;
+                Document doc = reader.document(id);
+                String key = doc.get("uid");
+                if (!FILENAME.equals(doc.get("parser")) || key == null || !key.startsWith("file://")) continue;
+                File file = new File(key.substring(7));
+                if (!workbook(file) || !key.equals(uid(file)) || !valid(file.getPath()) ||
+                        !file.toPath().startsWith(root.toPath())) continue;
+                count++;
+                if (files != null && files.size() < IndexFailures.LIMIT) files.add(file);
+            }
+        }
+        return count;
+    }
+
     private static String archiveVersion(Config settings) {
         // Never expose previously indexed contents after an exclusion changes,
         // even between the settings save and the next completed directory pass.
@@ -94,7 +134,7 @@ final class FormatSupport extends DeskLibrary {
         return supported(source) ? read(source, binary, cfg, cancelled, null) : null;
     }
 
-    private static String read(File source, FormatBinary binary, Config settings, BooleanSupplier cancelled,
+    static String read(File source, FormatBinary binary, Config settings, BooleanSupplier cancelled,
                                StringBuilder names) throws IOException {
         if (cancelled != null && cancelled.getAsBoolean()) throw new InterruptedIOException("已停止文档解析");
         if (settings == null || cfg != settings || !canRead(source)) throw new IOException("源文件不可用");
@@ -109,7 +149,8 @@ final class FormatSupport extends DeskLibrary {
         }
         FormatDocuments document = new FormatDocuments(binary,
                 () -> settings != cfg || cancelled != null && cancelled.getAsBoolean());
-        String result = document.text(source, bytes, settings, names);
+        String result = "docx".equals(extension(source.getName())) ?
+                document.wordBody(bytes) : document.text(source, bytes, settings, names);
         BasicFileAttributes after = attributes(path);
         if (settings != cfg || !canRead(source) || before.size() != after.size() ||
                 !before.lastModifiedTime().equals(after.lastModifiedTime()) ||
@@ -229,6 +270,11 @@ final class FormatSupport extends DeskLibrary {
         }
 
         private void write(Term key, Document doc) throws Exception {
+            replace(key, doc);
+            checkpoint();
+        }
+
+        private void replace(Term key, Document doc) throws Exception {
             check();
             if (writer == null) {
                 guard();
@@ -242,12 +288,43 @@ final class FormatSupport extends DeskLibrary {
             if (settings != cfg) throw new IOException("目录规则已变化，请重新更新");
             if (doc == null) writer.deleteDocuments(key);
             else writer.updateDocument(key, doc);
+        }
+
+        private void checkpoint() throws IOException {
             if (++updated % 128 == 0 || chars >= 4 * MB) {
                 guard();
                 check();
                 writer.commit();
                 chars = 0;
             }
+        }
+
+        private void stream(Term key, Document old, File file, long length, long modified) throws Exception {
+            BasicFileAttributes before = attributes(file.toPath());
+            if (!canRead(file) || length != before.size() || modified != before.lastModifiedTime().toMillis()) return;
+            try (Reader text = WorkbookReader.open(file, () -> stop || settings != cfg)) {
+                Document doc = replacement(old, "", OfficeRecovery.BOOK);
+                doc.removeFields("parser");
+                doc.removeFields("content");
+                add(doc, "PARSER", text instanceof StringReader ? OfficeRecovery.WEB : OfficeRecovery.BOOK);
+                doc.add(new org.apache.lucene.document.TextField("content", text));
+                add(doc, "CONTENT", old.get("filename") + " " + old.get("title"));
+                replace(key, doc);
+            } catch (WorkbookReader.Invalid bad) {
+                check();
+                Document warning = replacement(old, "", OfficeRecovery.BOOK);
+                warning.add(new org.apache.lucene.document.StringField(BOOK_ERROR, "1",
+                        org.apache.lucene.document.Field.Store.NO));
+                replace(key, warning);
+            }
+            BasicFileAttributes after = attributes(file.toPath());
+            if (length != after.size() || !before.lastModifiedTime().equals(after.lastModifiedTime()) ||
+                    !Objects.equals(before.fileKey(), after.fileKey()) || !canRead(file))
+                throw new IOException("读取时表格已变化，请重新更新");
+            // A stream is consumed inside updateDocument. Check the source
+            // identity before allowing the batch to become visible.
+            if (length >= 4 * MB) chars = 4 * MB;
+            checkpoint();
         }
 
         void collect(String field, String value) throws Exception {
@@ -260,8 +337,9 @@ final class FormatSupport extends DeskLibrary {
                 if (present != null && !present.get(id)) continue;
                 Document old = reader.document(id);
                 String type = old.get("type"), uid = old.get("uid");
-                if (!TYPES.contains(type) || uid == null || !uid.startsWith("file://")) continue;
-                String version = isArchive(type) ? archive : VERSION;
+                boolean book = "xlsx".equals(type);
+                if ((!book && !TYPES.contains(type)) || uid == null || !uid.startsWith("file://")) continue;
+                String version = book ? OfficeRecovery.BOOK : isArchive(type) ? archive : VERSION;
                 if (version.equals(old.get(STAMP)) || isArchive(type) && !settings.archives) continue;
                 String previous = old.get("parser");
                 if (!FILENAME.equals(previous) && (previous == null || !previous.startsWith("FolioFormat"))) continue;
@@ -276,6 +354,10 @@ final class FormatSupport extends DeskLibrary {
                 stage = "正在补充文档正文  ·  " + (updated + 1);
                 IndexThrottle.poll();
                 check();
+                if (book) {
+                    stream(key, old, file, length, modified);
+                    continue;
+                }
                 String body;
                 StringBuilder names = new StringBuilder();
                 try {
@@ -423,7 +505,7 @@ final class FormatSupport extends DeskLibrary {
     /** Return the physical solid archives present after an exact-UID delta. */
     static Set<File> refresh(Object item, Collection<File> changes) throws Exception {
         Set<File> indexed = new LinkedHashSet<>();
-        if (changes != null && changes.stream().noneMatch(f -> supported(f) || solid(extension(f.getName())))) return indexed;
+        if (changes != null && changes.stream().noneMatch(f -> supported(f) || workbook(f) || solid(extension(f.getName())))) return indexed;
         check();
         File root = (File)call(item, "getCanonicalRootFile");
         if (!cfg.dirs.contains(root)) return indexed;
@@ -432,6 +514,7 @@ final class FormatSupport extends DeskLibrary {
              DirectoryReader reader = DirectoryReader.open(live);
              Pass pass = new Pass(root, live, reader)) {
             if (changes == null) {
+                pass.collect("type", "xlsx");
                 for (String type : TYPES) {
                     if (solid(type) || isArchive(type) && !cfg.archives) continue;
                     pass.collect("type", type);
@@ -441,7 +524,7 @@ final class FormatSupport extends DeskLibrary {
                 for (File file : new LinkedHashSet<>(changes)) {
                     if (solid(extension(file.getName()))) {
                         if (pass.sync(file, true)) indexed.add(file);
-                    } else if (supported(file)) pass.collect("uid", uid(file));
+                    } else if (supported(file) || workbook(file)) pass.collect("uid", uid(file));
                 }
             }
             pass.finish();

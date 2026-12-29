@@ -741,7 +741,9 @@ final class FragmentSearch extends DeskLibrary {
 
     private String verify(File file, Document doc, Object config, String parser) throws Exception {
         String name = file.getName();
-        boolean extension = FormatSupport.supported(file);
+        boolean workbook = OfficeRecovery.sheet(parser);
+        boolean word = OfficeRecovery.WORD.equals(parser);
+        boolean extension = FormatSupport.supported(file) || word || workbook;
         if (FormatSupport.isArchive(FormatSupport.extension(name))
                 && (parser == null || !FormatSupport.current(parser))) {
             if (query.contextual) record(file, query.evaluate(file, null, ocr.get(file), true, this::checkQuery));
@@ -753,7 +755,7 @@ final class FragmentSearch extends DeskLibrary {
         }
         long length = file.length(), modified = file.lastModified();
         if (query.quickPanel && extension) { skip(file, SearchReport.FORMAT); return null; }
-        if (length > (query.quickPanel ? 4 * MB : MAX_DOCUMENT)) { skip(file, SearchReport.TOO_LARGE); return null; }
+        if (length > (query.quickPanel ? 4 * MB : workbook ? WorkbookReader.MAX_FILE : MAX_DOCUMENT)) { skip(file, SearchReport.TOO_LARGE); return null; }
         if (!Long.toString(length).equals(doc.get("size")) || !Long.toString(modified).equals(doc.get("last_modified"))) {
             skip(file, SearchReport.CHANGED);
             return null;
@@ -770,6 +772,23 @@ final class FragmentSearch extends DeskLibrary {
         if (length > remaining) return query.quickPanel ? "快速核验已达上限" : "本批候选文件大小已达上限 128 MB";
         result.checked++;
         remaining -= length;
+        if (workbook || word) {
+            String text;
+            try {
+                text = word ? OfficeRecovery.word(file, cancelled) :
+                        WorkbookReader.window(file, cancelled, part -> query.probe(part, this::checkQuery), query.fullScan);
+            } catch (FormatDocuments.Limit limit) {
+                skip(file, workbook ? "复杂查询核验上限约 839 万字符，请使用普通关键词搜索" : SearchReport.PARSE);
+                return null;
+            }
+            checkQuery();
+            if (file.length() != length || file.lastModified() != modified || !canRead(file)) {
+                skip(file, SearchReport.CHANGED);
+                return null;
+            }
+            record(file, query.evaluate(file, text, ocr.get(file), workbook && !query.fullScan, this::checkQuery));
+            return null;
+        }
         // Extraction can depend on the extension and the current set of archive
         // exclusions. Never reuse another file's cache, even for equal bytes.
         if (extension) {

@@ -130,6 +130,28 @@ final class FormatDocuments {
         return output.toString().trim();
     }
 
+    /** Fallback for rejected package properties. Require an actual Word body
+     * and do not treat unrelated XML, comments or embedded objects as text. */
+    String wordBody(byte[] data) throws IOException {
+        boolean[] found = new boolean[2];
+        unpack(data, (path, xml) -> {
+            String name = path.toLowerCase(Locale.ROOT);
+            if ("[content_types].xml".equals(name)) found[0] = true;
+            if ("word/document.xml".equals(name)) {
+                if (found[1]) throw bad();
+                int start = output.length();
+                FormatXml.read(xml, FormatXml.Kind.WORD, this);
+                found[1] = output.length() > start;
+                line();
+            } else if (name.matches("word/(header[0-9]*|footer[0-9]*|footnotes|endnotes)\\.xml")) {
+                FormatXml.read(xml, FormatXml.Kind.OFFICE, this);
+                line();
+            }
+        });
+        if (!found[0] || !found[1]) throw bad();
+        return output.toString().trim();
+    }
+
     private void document(String ext, byte[] data) throws IOException {
         check();
         if (data.length == 0) return;

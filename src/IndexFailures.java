@@ -27,7 +27,9 @@ final class IndexFailures extends DeskLibrary {
         }
     }
 
-    private static String explain(Object error) {
+    private static String explain(File file, Object error) {
+        String incomplete = OfficeRecovery.incomplete(file);
+        if (!incomplete.isEmpty()) return incomplete;
         try {
             String type = ((Enum<?>)call(error, "getErrorType")).name();
             switch (type) {
@@ -72,7 +74,18 @@ final class IndexFailures extends DeskLibrary {
                 if (rows.size() >= LIMIT) continue;
                 List<?> errors = (List<?>)call(doc, "getErrors");
                 if (!errors.isEmpty())
-                    rows.add(new Entry(file, explain(errors.get(0)), root.getKey(), root.getValue(), doc));
+                    rows.add(new Entry(file, explain(file, errors.get(0)), root.getKey(), root.getValue(), doc));
+            }
+            List<File> sheets = new ArrayList<>();
+            warnings += FormatSupport.workbookFailures(root.getValue(), sheets, cancel);
+            for (File file : sheets) {
+                if (rows.size() >= LIMIT) break;
+                String reason = OfficeRecovery.incomplete(file);
+                if (reason.isEmpty()) reason = file.length() > WorkbookReader.MAX_FILE ?
+                        "表格超过 64 MiB 读取上限，仅按文件名检索" : "表格无法完整读取，请检查文件格式、加密或展开大小";
+                Object folder = IndexDelta.parent(root.getValue(), root.getKey().toPath().relativize(file.toPath()));
+                Object doc = folder == null ? null : call(folder, "getDocument", file.getName());
+                if (doc != null) rows.add(new Entry(file, reason, root.getKey(), root.getValue(), doc));
             }
         }
         indexWarnings = warnings;
@@ -83,18 +96,21 @@ final class IndexFailures extends DeskLibrary {
     static boolean retry(Entry selected) throws Exception {
         check();
         if (selected == null || active.get(selected.root) != selected.owner ||
-                !cfg.dirs.contains(selected.root) || !(Boolean)call(selected.document, "hasErrors"))
+                !cfg.dirs.contains(selected.root) || (!(Boolean)call(selected.document, "hasErrors") &&
+                !FormatSupport.workbookFailure(selected.owner, selected.file)))
             throw new IOException("所选记录已变化，请刷新失败清单。");
-        if (!canRead(selected.file) || selected.file.length() > 32L * MB)
-            throw new IOException("重试限可直接读取的 32 MiB 以内文件，请检查文件或手动更新索引。");
+        long limit = FormatSupport.workbook(selected.file) ? WorkbookReader.MAX_FILE : 32L * MB;
+        if (!canRead(selected.file) || selected.file.length() > limit)
+            throw new IOException("重试限可直接读取的 " + (limit / MB) + " MiB 以内文件，请检查文件或手动更新索引。");
         IndexDelta one = new IndexDelta(Collections.singleton(selected.file));
         one.requiredFailure = selected.document;
         int previous = indexWarnings;
         try {
             retrySelected(one);
-        } finally {
-            indexWarnings = appliedDelta == one ? Math.max(0, previous - 1) : previous;
-        }
-        return appliedDelta == one && one.indexed.contains(selected.file);
+            if (appliedDelta != one || !one.indexed.contains(selected.file) ||
+                    FormatSupport.workbookFailure(selected.owner, selected.file)) return false;
+            previous = Math.max(0, previous - 1);
+            return true;
+        } finally { indexWarnings = previous; }
     }
 }

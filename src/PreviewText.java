@@ -30,6 +30,23 @@ final class PreviewText extends DeskLibrary {
             if (hasOcr && (h.ocrMatch || h.ocrPreview || h.preview == null && (h.doc == null || h.kind == 5)))
                 return recognized(f, term);
             if (h.preview != null) return excerpt(h.source, h.preview, term, null);
+            if (h.doc != null && ("xlsx".equalsIgnoreCase(h.ext) || "docx".equalsIgnoreCase(h.ext))) {
+                String parser = (String)call(h.doc, "getParserName");
+                String literal = mode == Config.ADVANCED ? "" : term;
+                if (OfficeRecovery.WORD.equals(parser)) {
+                    String text = OfficeRecovery.word(f, () -> Thread.currentThread().isInterrupted());
+                    return excerpt("Word 正文", text, literal, null);
+                }
+                if (OfficeRecovery.sheet(parser)) {
+                    FragmentSearch.Needle needle = literal.isEmpty() ? null : PreviewMatch.needle(literal);
+                    String text = WorkbookReader.window(f, () -> Thread.currentThread().isInterrupted(),
+                            needle == null ? null : part -> needle.find(part, 0) != null, false);
+                    if (h.time > 0 && h.time != f.lastModified() || !canRead(f))
+                        return new PreviewText("文件已修改", "请更新索引后重试。");
+                    return excerpt(OfficeRecovery.WEB.equals(parser) ? "网页正文（扩展名为 xlsx）" : "表格正文",
+                            text, literal, null);
+                }
+            }
             if (FormatSupport.supported(f)) {
                 String text = IndexTextCache.extractFormat(f, h.doc);
                 if (text != null && !text.trim().isEmpty())

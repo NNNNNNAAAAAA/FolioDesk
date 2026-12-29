@@ -15,13 +15,41 @@ final class RichWorkbook extends EngineBridge {
 
     private final List<Sheet> sheets = new ArrayList<>();
     private final List<String> strings = new ArrayList<>();
-    private final List<Integer> formats = new ArrayList<>();
-    private final Map<Integer, String> custom = new HashMap<>();
+    // The index and the visual preview must agree about dates, leading zeros
+    // and percent formats. Keep only the bounded number styles for indexing.
+    static final class NumberStyles {
+        final List<Integer> formats = new ArrayList<>();
+        final Map<Integer, String> custom = new HashMap<>();
+        boolean date1904;
+        private Object formatter;
+        private Method raw;
+
+        void init() throws Exception {
+            formatter = cls("org.apache.poi.ss.usermodel.DataFormatter").getConstructor().newInstance();
+            raw = formatter.getClass().getMethod("formatRawCellContents", double.class, int.class, String.class, boolean.class);
+        }
+
+        String display(String value, int style) {
+            int num = style < 0 || style >= formats.size() ? 0 : formats.get(style);
+            if (num == 0) return value.endsWith(".0") ? value.substring(0, value.length() - 2) : value;
+            try {
+                String fmt = custom.get(num);
+                if (fmt == null && num < 164) {
+                    fmt = (String)call(cls("org.apache.poi.ss.usermodel.BuiltinFormats"), "getBuiltinFormat", num);
+                    if (fmt != null) custom.put(num, fmt);
+                }
+                if (fmt == null || fmt.length() > 100) return value;
+                if (formatter == null) init();
+                String result = (String)raw.invoke(formatter, Double.parseDouble(value), num, fmt, date1904);
+                return result == null || result.isEmpty() || result.length() > 512 ? value : result;
+            } catch (Exception ignored) { return value; }
+        }
+    }
+
+    private NumberStyles numbers = new NumberStyles();
     private final List<Look> looks = new ArrayList<>();
     private int chars, cells, stringChars, merges, columnStyles, rowStyles;
-    private boolean date1904;
-    private Object formatter;
-    private Method raw;
+
     private boolean limited;
 
     private static final class Limit extends IOException {}
@@ -334,13 +362,13 @@ final class RichWorkbook extends EngineBridge {
                     if (key.equals("fgColor")) fill = color(r);
                 }
                 int id = RichOffice.number(RichOffice.attr(r, "numFmtId"), 0);
-                if (key.equals("numFmt") && custom.size() < 4096) {
+                if (key.equals("numFmt") && numbers.custom.size() < 4096) {
                     String pattern = RichOffice.attr(r, "formatCode");
-                    if (pattern.length() <= 100) custom.put(id, pattern);
+                    if (pattern.length() <= 100) numbers.custom.put(id, pattern);
                 }
                 if (key.equals("xf") && inStyles) {
-                    if (formats.size() >= 65536) throw new Limit();
-                    formats.add(id);
+                    if (numbers.formats.size() >= 65536) throw new Limit();
+                    numbers.formats.add(id);
                     look = new Look();
                     int font = RichOffice.number(RichOffice.attr(r, "fontId"), 0);
                     int bg = RichOffice.number(RichOffice.attr(r, "fillId"), 0);
@@ -370,14 +398,7 @@ final class RichWorkbook extends EngineBridge {
         }
         if ("b".equals(type)) return "1".equals(rawValue) ? "TRUE" : "FALSE";
         if (!type.isEmpty() && !"n".equals(type) || rawValue.isEmpty() || rawValue.length() > 40) return rawValue;
-        int num = style < 0 || style >= formats.size() ? 0 : formats.get(style);
-        if (num == 0) return rawValue.endsWith(".0") ? rawValue.substring(0, rawValue.length() - 2) : rawValue;
-        try {
-            String fmt = custom.get(num);
-            if (fmt == null) fmt = (String)call(cls("org.apache.poi.ss.usermodel.BuiltinFormats"), "getBuiltinFormat", num);
-            if (fmt == null) return rawValue;
-            return (String)raw.invoke(formatter, Double.parseDouble(rawValue), num, fmt, date1904);
-        } catch (Exception ignored) { return rawValue; }
+        return numbers.display(rawValue, style);
     }
 
     private void readSheet(RichOffice book, Sheet sheet) throws Exception {
@@ -430,7 +451,7 @@ final class RichWorkbook extends EngineBridge {
             List<Sheet> ordered = new ArrayList<>();
             book.parse("xl/workbook.xml", (r, event, key) -> {
                 if (event != START_ELEMENT) return;
-                if (key.equals("workbookPr")) date1904 = RichOffice.attr(r, "date1904").matches("1|true");
+                if (key.equals("workbookPr")) numbers.date1904 = RichOffice.attr(r, "date1904").matches("1|true");
                 if (!key.equals("sheet")) return;
                 if (ordered.size() >= 128) { limited = true; return; }
                 String name = RichOffice.attr(r, "name");
@@ -456,7 +477,7 @@ final class RichWorkbook extends EngineBridge {
                 int format = ((Number)call(style, "getDataFormat")).intValue();
                 String pattern = (String)call(style, "getDataFormatString");
                 if (pattern == null || pattern.length() > 100) return Double.toString(number);
-                return (String)raw.invoke(formatter, number, format, pattern, date1904);
+                return (String)numbers.raw.invoke(numbers.formatter, number, format, pattern, numbers.date1904);
             case 1: return (String)call(cell, "getStringCellValue");
             case 4: return (Boolean)call(cell, "getBooleanCellValue") ? "TRUE" : "FALSE";
             default: return "";
@@ -493,7 +514,7 @@ final class RichWorkbook extends EngineBridge {
         try (InputStream source = new BufferedInputStream(new FileInputStream(file));
              Closeable book = (Closeable)cls("org.apache.poi.hssf.usermodel.HSSFWorkbook")
                      .getConstructor(InputStream.class).newInstance(source)) {
-            Method format = formatter.getClass().getMethod("formatCellValue", cls("org.apache.poi.ss.usermodel.Cell"));
+            Method format = numbers.formatter.getClass().getMethod("formatCellValue", cls("org.apache.poi.ss.usermodel.Cell"));
             Method styleOf = cls("org.apache.poi.ss.usermodel.Cell").getMethod("getCellStyle");
             Method typeOf = cls("org.apache.poi.ss.usermodel.Cell").getMethod("getCellType");
             Method indexOf = cls("org.apache.poi.ss.usermodel.CellStyle").getMethod("getIndex");
@@ -522,7 +543,7 @@ final class RichWorkbook extends EngineBridge {
                         if (type == 2) {
                             type = (Integer)call(c, "getCachedFormulaResultType");
                             text = legacyValue(c, style, type);
-                        } else text = (String)format.invoke(formatter, c);
+                        } else text = (String)format.invoke(numbers.formatter, c);
                         cell(dest, r, col, text, look, type == 0);
                     }
                 }
@@ -543,17 +564,14 @@ final class RichWorkbook extends EngineBridge {
 
     static RichWorkbook open(File file, String type) throws Exception {
         RichWorkbook book = new RichWorkbook();
-        book.formatter = cls("org.apache.poi.ss.usermodel.DataFormatter").getConstructor().newInstance();
-        book.raw = book.formatter.getClass().getMethod("formatRawCellContents", double.class, int.class, String.class, boolean.class);
+        book.numbers.init();
         try {
             if (type.equals("XLSX")) book.modern(file);
             else book.legacy(file);
         } catch (Limit stop) { book.limited = true; }
         book.strings.clear();
-        book.formats.clear();
+        book.numbers = null;
         book.looks.clear();
-        book.custom.clear();
-        book.formatter = null;
         int pages = 0;
         for (Iterator<Sheet> it = book.sheets.iterator(); it.hasNext();) {
             Sheet sheet = it.next();
