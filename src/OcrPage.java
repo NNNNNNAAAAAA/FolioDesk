@@ -17,6 +17,7 @@ public final class OcrPage {
     static final int NO_MEMORY = 13;
     static final int PAGE_MISSING = 14;
     static final String READY = "page.png";
+    static final String PAGE_COUNT = "page.count";
 
     private static int render() throws IOException {
         Path work = Paths.get(System.getProperty("java.io.tmpdir"));
@@ -37,6 +38,12 @@ public final class OcrPage {
             if (!pdf.getCurrentAccessPermission().canExtractContent()) return LOCKED;
             int total = pdf.getNumberOfPages();
             if (total == 0) return INVALID;
+            if (Boolean.getBoolean("foliodesk.pageCount")) {
+                try (DataOutputStream count = new DataOutputStream(
+                        Files.newOutputStream(work.resolve(PAGE_COUNT), StandardOpenOption.CREATE_NEW))) {
+                    count.writeInt(total);
+                }
+            }
             if (selected && pages[limit - 1] > total) return PAGE_MISSING;
             PDFRenderer renderer = new PDFRenderer(pdf);
             renderer.setSubsamplingAllowed(true);

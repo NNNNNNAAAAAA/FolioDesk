@@ -182,7 +182,7 @@ final class LibraryTools extends DeskUI {
 
     static JDialog pageEditor(String[] chosen) {
         JDialog d = QueryPanel.dialog(frame, "PDF 文字识别", 552, 291);
-        d.add(QueryPanel.heading("选择识别页码", "最多选择 10 页。已识别的其他页会保留。"), "North");
+        d.add(QueryPanel.heading("选择识别页码", "立即识别最多 10 页。已识别的其他页会保留。"), "North");
         JTextField value = QueryPanel.field("", "例 2, 4-6");
         JPanel input = pane(0, 7);
         input.add(value, "North");
@@ -191,6 +191,40 @@ final class LibraryTools extends DeskUI {
         d.add(input);
         JPanel actions = row(8);
         actions.add(new Btn("取消", 0, d::dispose));
+        Hit target = selected;
+        if (OcrBackground.enabled() && target != null && target.path != null && OcrPages.pdf(new File(target.path))) {
+            Btn background = new Btn("后台前 " + cfg.ocrIdlePages + " 页", 1, () -> {
+                if (!value.getText().trim().isEmpty()) {
+                    note.setText("后台按设置从第 1 页开始。请清空页码或使用“开始识别”。");
+                    value.selectAll();
+                    value.requestFocusInWindow();
+                    return;
+                }
+                d.dispose();
+                Config current = cfg;
+                worker.execute(() -> {
+                    if (cfg != current) return;
+                    String message;
+                    try {
+                        OcrBackground.promote(new File(target.path));
+                        indexSize = LibraryStatus.used();
+                        message = OcrBackground.snapshot().paused ? "已排至首位，请在后台识别队列恢复任务。"
+                                : "已排至首位，电脑空闲后将跳过已识别的页面。";
+                    } catch (IOException failed) {
+                        message = failed.getMessage() == null ? "无法加入后台队列。" : failed.getMessage();
+                    }
+                    String result = message;
+                    SwingUtilities.invokeLater(() -> {
+                        if (cfg == current && target == selected && !busy) {
+                            meta.setText(result);
+                            stats();
+                        }
+                    });
+                });
+            });
+            background.setToolTipText("按已保存的后台页数优先处理，仅补充未识别的页面。");
+            actions.add(background);
+        }
         Btn run = new Btn("开始识别", 2, () -> {
             String request = value.getText().trim();
             try {

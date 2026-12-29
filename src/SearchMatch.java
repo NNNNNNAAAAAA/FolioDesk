@@ -9,7 +9,7 @@ final class SearchMatch {
     private static final int MARKS = 250, COUNT = 10000, CHARS = 2400;
     String text, first;
     int count, page, mask;
-    boolean complete = true, filename, ocr;
+    boolean complete = true, filename, ocr, literal;
     final List<int[]> ranges = new ArrayList<>();
     final List<Integer> positions = new ArrayList<>();
     private int firstStart = Integer.MAX_VALUE, firstEnd;

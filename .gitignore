@@ -6,6 +6,8 @@
 !/README.md
 !/docs/
 !/docs/search.png
+!/docs/formats.md
+!/docs/sharing.md
 !/THIRD_PARTY.md
 !/build.ps1
 !/src/
@@ -30,6 +32,11 @@
 !/test/SearchSmoke16.java
 !/test/SearchStress16.java
 !/test/PreviewSmoke.java
+!/test/SearchSmoke24.java
+!/test/OcrBackground21.java
+!/test/FormatSmoke22.java
+!/test/PreviewSmoke23.java
+!/test/ShareSmoke24.java
 !/test/Acceptance.java
 !/test/AcceptanceCorpus.java
 !/test/acceptance.ps1

@@ -78,6 +78,7 @@ final class IndexJournal extends DeskLibrary {
             data.writeInt(cfg.analyzer);
             data.writeUTF(cfg.include);
             data.writeUTF(cfg.exclude);
+            data.writeBoolean(cfg.archives);
             data.writeInt(cfg.dirs.size());
             require(active.size() == cfg.dirs.size());
             for (File root : cfg.dirs) {
@@ -341,6 +342,7 @@ final class IndexJournal extends DeskLibrary {
     }
 
     static void full() {
+        IndexReuse.reset();
         if (current == null) return;
         current.dirs.clear();
         current.touched.clear();

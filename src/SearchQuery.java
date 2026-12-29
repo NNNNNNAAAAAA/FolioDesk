@@ -10,7 +10,7 @@ import java.util.regex.Matcher;
 final class SearchQuery {
     static final int MAX_TERMS = 12;
     final String anchor;
-    final boolean contextual, fullScan, quickSlides;
+    final boolean contextual, fullScan, quickSlides, hanVariants, idVariants;
     private final boolean whole;
     private final FragmentSearch.Needle anchorWord;
     private final SearchRegex regex;
@@ -27,7 +27,8 @@ final class SearchQuery {
             return DeskStart.Config.FRAGMENT;
         // Tokenizers can treat different punctuation as the same separator in part numbers.
         // On a full smart query, verify the literal identifier before displaying any result.
-        if (mode == DeskStart.Config.PHRASE && options.smart && options.resultLimit == DeskSearch.LIMIT && identifier(text))
+        if (mode == DeskStart.Config.PHRASE && options.smart && options.resultLimit == DeskSearch.LIMIT
+                && (identifier(text) || options.idVariants && SearchVariants.compactModel(text)))
             return DeskStart.Config.FRAGMENT;
         if (mode != DeskStart.Config.AUTO) return mode;
         return DeskLibrary.cfg.analyzer == 0 && text.codePoints().allMatch(FragmentSearch::han)
@@ -38,7 +39,7 @@ final class SearchQuery {
         if (text.length() < 3 || text.length() > FragmentSearch.MAX_LENGTH
                 || !text.codePoints().anyMatch(Character::isDigit)) return false;
         for (int i = 1; i + 1 < text.length(); i++) {
-            if ("-‐‑–－_.,，:/\\".indexOf(text.charAt(i)) >= 0
+            if (SearchVariants.separator(text.charAt(i))
                     && Character.isLetterOrDigit(text.codePointBefore(i))
                     && Character.isLetterOrDigit(text.codePointAt(i + 1))) return true;
         }
@@ -64,9 +65,16 @@ final class SearchQuery {
         if (quoted) throw new IllegalArgumentException("关键词的双引号未闭合。");
     }
 
-    private static FragmentSearch.Needle[] needles(Collection<String> terms, boolean sensitive, boolean whole) {
-        return terms.stream().map(t -> new FragmentSearch.Needle(t, sensitive, whole))
-            .toArray(FragmentSearch.Needle[]::new);
+    private static FragmentSearch.Needle[] needles(Collection<String> terms, DeskSearch.Options options) {
+        // A user may deliberately supply both scripts of the same word.
+        // Count and highlight an occurrence once when they are equivalent.
+        List<FragmentSearch.Needle> result = new ArrayList<>();
+        for (String term : terms) {
+            FragmentSearch.Needle next = new FragmentSearch.Needle(term, options.caseSensitive,
+                options.wholeWords, options.hanVariants, options.idVariants);
+            if (result.stream().noneMatch(next::equivalent)) result.add(next);
+        }
+        return result.toArray(new FragmentSearch.Needle[0]);
     }
 
     SearchQuery(String term, int mode, DeskSearch.Options options) {
@@ -94,9 +102,12 @@ final class SearchQuery {
         }
         if (include.size() > MAX_TERMS || exclude.size() > MAX_TERMS)
             throw new IllegalArgumentException("包含和排除各最多 12 个关键词。");
-        anchorWord = regex == null && !special() ? new FragmentSearch.Needle(anchor, options.caseSensitive, whole) : null;
-        positive = needles(include, options.caseSensitive, whole);
-        negative = needles(exclude, options.caseSensitive, whole);
+        hanVariants = regex == null && options.hanVariants && anchor.codePoints().anyMatch(FragmentSearch::han);
+        idVariants = regex == null && options.idVariants && SearchVariants.number(anchor);
+        positive = needles(include, options);
+        negative = needles(exclude, options);
+        anchorWord = positive.length == 1 ? positive[0] : positive.length == 0 ? null
+            : new FragmentSearch.Needle(anchor, options.caseSensitive, whole, hanVariants, idVariants);
         required = (1 << Math.max(1, positive.length)) - 1;
         contextual = negative.length > 0 || positive.length > 1;
         fullScan = regex != null || contextual || special();
@@ -163,7 +174,10 @@ final class SearchQuery {
                 }
             }
         }
-        if (!firstOnly && hit != null) hit.finish(text);
+        if (!firstOnly && hit != null) {
+            hit.literal = positive.length == 1;
+            hit.finish(text);
+        }
         return hit;
     }
 

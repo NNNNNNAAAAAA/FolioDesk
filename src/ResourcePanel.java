@@ -185,7 +185,7 @@ final class ResourcePanel extends DeskUI {
         fields[2].setText("系统 CPU " + (s.cpuPercent < 0 ? "暂无读数" : s.cpuPercent + "%")
                 + "    ·    " + (cfg.adaptiveIndex ? s.throttled ? "忙时降速中" : "已启用忙时降速" : "已关闭忙时降速")
                 + (s.lastIndexMs <= 0 ? "" : String.format(Locale.ROOT, "    ·    上次用时 %.1f 秒", s.lastIndexMs / 1000.0)));
-        fields[3].setText(s.journal);
+        fields[3].setText(s.journal + "   ·   已跳过 " + IndexReuse.saved() + " 次重复文件通知");
         fields[4].setText(s.compression);
         for (JLabel l : fields) l.setToolTipText(" " + l.getText());
         if (!s.trend.equals(trend.getText())) {

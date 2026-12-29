@@ -179,7 +179,7 @@ final class PreviewPipe {
         int offset = 0;
         for (String section : text.split("\f", -1)) {
             int number = hit.kind == 1 ? DeskLibrary.ocrPage(file, offset) : 1;
-            if (number > 0 && FragmentSearch.contains(section, term)) cached.put(number, offset);
+            if (number > 0 && PreviewMatch.contains(section, term)) cached.put(number, offset);
             offset++;
         }
     }
@@ -392,6 +392,7 @@ final class PreviewPipe {
         boolean light = compact();
         ProcessBuilder command = new ProcessBuilder(java, light ? "-Xms8m" : "-Xms16m", light ? "-Xmx144m" : "-Xmx192m",
                 "-Ddesk.preview.compact=" + light, "-XX:+UseSerialGC",
+                "-Ddesk.preview.han=" + conf.hanVariants, "-Ddesk.preview.ids=" + conf.idVariants,
                 "-XX:TieredStopAtLevel=1", "-Djava.awt.headless=true", "-Djava.io.tmpdir=" + temp,
                 "-Duser.home=" + temp, "-Dpdfbox.fontcache=" + fonts, "-cp", classpath(), "DocumentRenderer");
         if (session != null) command.command().add("--session");

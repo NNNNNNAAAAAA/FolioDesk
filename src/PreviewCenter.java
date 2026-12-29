@@ -148,7 +148,7 @@ final class PreviewCenter extends DeskUI {
     private String formatName() {
         return item == null || item.kind == 1 ? "原版" :
                 DocumentRenderer.picture(item.ext) ? "原图" :
-                item.ext.startsWith("XLS") ? "表格" : "图文";
+                item.ext.startsWith("XLS") ? "表格" : "PPTX".equals(item.ext) ? "幻灯片" : "图文";
     }
 
     private void closeSurface() {
@@ -229,8 +229,9 @@ final class PreviewCenter extends DeskUI {
             clearMarks();
             String text = original.getText();
             try {
+                FragmentSearch.Needle needle = PreviewMatch.needle(q);
                 for (int at = 0; at < text.length() && offsets.size() < 250;) {
-                    int[] match = FragmentSearch.find(text, q, at);
+                    int[] match = needle.find(text, at);
                     if (match == null || match[1] <= at) break;
                     offsets.add(match);
                     marks.add(original.getHighlighter().addHighlight(match[0], match[1],

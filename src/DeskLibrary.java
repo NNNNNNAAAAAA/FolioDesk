@@ -224,6 +224,7 @@ public class DeskLibrary extends DeskStart {
 
     private static void updateRoot(File root, boolean repair) throws Exception {
         validateRoot(root);
+        IndexReuse.reset();
         Object previous = active.get(root);
         index = repair ? null : previous;
         boolean fresh = index == null;
@@ -243,7 +244,7 @@ public class DeskLibrary extends DeskStart {
         call(x, "setZipExtensions", Collections.emptyList());
         List<Object> rules = new ArrayList<>((Collection<?>)call(cls(M + "index.IndexingConfig").getDeclaredConstructor().newInstance(), "getPatternActions"));
         rules.add(0, rule("(?i).*\\.xls", "DETECT_MIME", "FILENAME"));
-        rules.add(0, rule("(?i).*\\.(rar|7z|tar|tgz|gz|bz2|xz|tbz|tb2|tbz2|zip|jar)", "EXCLUDE", "FILENAME"));
+        rules.add(0, rule(FormatSupport.archiveExclusion(), "EXCLUDE", "FILENAME"));
         if (cfg.allow != null) rules.add(0, rule("(?iu)(?!" + cfg.allow.pattern() + "$).*", "EXCLUDE", "FILENAME"));
         if (cfg.deny != null) rules.add(0, rule("(?iu).*" + cfg.deny.pattern() + ".*", "EXCLUDE", "PATH"));
         call(x, "setPatternActions", rules);
@@ -289,6 +290,8 @@ public class DeskLibrary extends DeskStart {
         } finally {
             lock.unlock();
         }
+        check();
+        FormatSupport.refresh(index, null);
         check();
         indexedFiles += count(index);
         rootsDone++;
@@ -429,8 +432,8 @@ public class DeskLibrary extends DeskStart {
         return name.toLowerCase(Locale.ROOT).matches(".*\\.(jpe?g|png|bmp|tiff?|pdf)");
     }
 
-    private static final int OCR_ENTRIES = 1000;
-    private static final int OCR_CHARACTERS = 2000000;
+    static final int OCR_ENTRIES = 1000;
+    static final int OCR_CHARACTERS = 2000000;
     private static final int OCR_KEY_CHARACTERS = 1000000;
     static volatile Map<String, String> cache = Collections.emptyMap();
     static final List<File> queue = new ArrayList<>();
@@ -438,7 +441,21 @@ public class DeskLibrary extends DeskStart {
     // Auto may read older language records without duplicating them in ocr.gz.
     // Donor reuse and writes always consult the exact-mode records above.
     private static volatile Map<String, OcrText> visibleOcr = Collections.emptyMap();
-    private static boolean cacheReadable;
+    private static volatile boolean cacheReadable;
+
+    static OcrText cachedOcr(String key) { return visibleOcr.get(key); }
+    static boolean readableOcr() { return cacheReadable; }
+
+    static final class OcrCapacity extends IOException {
+        OcrCapacity() { super("OCR 缓存已满，后台识别已暂停，原有结果已保留。"); }
+    }
+
+    static String ocrUsage() {
+        Map<String, OcrText> records = ocrRecords;
+        int size = 0;
+        for (OcrText item : records.values()) size += item.text.length();
+        return String.format("缓存 %,d / %,d 份    ·    %,d / %,d 字", records.size(), OCR_ENTRIES, size, OCR_CHARACTERS);
+    }
 
     static String id(File f) {
         return cfg.language + "\t" + cfg.pages + "\t" + f.lastModified() + "\t" + f.length() + "\t" + f.getPath();
@@ -459,7 +476,8 @@ public class DeskLibrary extends DeskStart {
         if (!cfg.ocr || !canRead(donor)) return null;
         OcrText record = ocrRecords.get(id(donor));
         if (record == null) return null;
-        return OcrPages.pdf(donor) ? record.prefix(cfg.pages) : record.text;
+        String text = OcrPages.pdf(donor) ? record.prefix(cfg.pages) : record.text;
+        return text != null && text.length() <= OcrWorker.MAX_TEXT ? text : null;
     }
 
     static int[] findOcr(String text, String term) {
@@ -551,12 +569,14 @@ public class DeskLibrary extends DeskStart {
                 if (++n > OCR_ENTRIES) return;
                 input.unread(first);
                 String k = data.readUTF();
-                String v = data.readUTF();
-                size += v.length();
                 keys += k.length();
-                if (size > OCR_CHARACTERS || keys > OCR_KEY_CHARACTERS || v.length() > OcrWorker.MAX_TEXT) return;
+                if (keys > OCR_KEY_CHARACTERS + OCR_ENTRIES) return;
                 String[] parts = k.split("\t", 5);
                 if (parts.length != 5 || !parts[0].matches("[a-zA-Z0-9-]{2,40}") || !new File(parts[4]).isAbsolute()) return;
+                String v = OcrText.readValue(data, parts);
+                size += v.length();
+                if (size > OCR_CHARACTERS) return;
+                k = OcrText.keyWith(k, parts[1]);
                 OcrText record = OcrText.decode(parts, k, v);
                 // Old profiles used separate keys for "first 1", "first 3" etc.
                 // Treat those as coverage of the same revision, independent of today's prefix.
@@ -571,6 +591,10 @@ public class DeskLibrary extends DeskStart {
     }
 
     private static void storeOcr(String key, OcrText result) throws Exception {
+        storeOcr(key, result, null);
+    }
+
+    private static void storeOcr(String key, OcrText result, OcrSession.Check gate) throws Exception {
         Map<String, OcrText> entries = new LinkedHashMap<>(ocrRecords);
         OcrText previous = entries.get(key);
         OcrText readable = visibleOcr.get(key);
@@ -587,6 +611,8 @@ public class DeskLibrary extends DeskStart {
             keys += item.key.length();
         }
         while (size > OCR_CHARACTERS || keys > OCR_KEY_CHARACTERS || entries.size() > OCR_ENTRIES) {
+            // An unattended scan must never cycle through and evict a user's manual readings.
+            if (gate != null) throw new OcrCapacity();
             String oldest = entries.keySet().iterator().next();
             OcrText dropped = entries.remove(oldest);
             keys -= dropped.key.length();
@@ -599,12 +625,15 @@ public class DeskLibrary extends DeskStart {
             try (DataOutputStream out = new DataOutputStream(new GZIPOutputStream(Files.newOutputStream(tmp)))) {
                 for (OcrText item : entries.values()) {
                     check();
-                    out.writeUTF(item.key);
-                    out.writeUTF(item.text);
+                    if (gate != null) gate.run();
+                    item.write(out);
                 }
             }
             guard();
             check();
+            if (gate != null) gate.run();
+            File source = new File(path);
+            if (!key.equals(id(source)) || !canRead(source)) throw new IOException("文件正在变更");
             Files.move(tmp, cacheFile().toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             publishCache(entries);
         } finally {
@@ -617,6 +646,7 @@ public class DeskLibrary extends DeskStart {
         if (Files.exists(path, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
             throw new IOException("OCR 缓存路径异常，请检查存储位置。");
         OcrFailure.validatePath();
+        OcrBackground.clear();
         Files.deleteIfExists(path);
         publishCache(Collections.emptyMap());
         clearOcrFailures();
@@ -633,6 +663,46 @@ public class DeskLibrary extends DeskStart {
 
     static String recognizeQueued(File f) throws Exception {
         return runOcr(f, OcrPages.parse(f, "", cfg.pages), true);
+    }
+
+    /** A cache commit is the checkpoint. A later queue write can be replayed safely. */
+    static boolean recognizeIdle(File f, String key, OcrPages request, OcrSession.Check gate,
+                                 OcrBackground.Reader reader) throws Exception {
+        gate.run();
+        if (!cacheReadable || !cfg.ocr || !cfg.ocrIdle || cfg.batch == 0 || !imageFile(f.getName())
+                || !valid(f.getPath()) || !canRead(f) || !key.equals(id(f)) || f.length() > 50 * MB)
+            throw new IOException("后台识别设置或文件已变更。");
+        guard();
+        check();
+        if (ocrRecords.size() >= OCR_ENTRIES && !ocrRecords.containsKey(key)) {
+            boolean replaces = false;
+            for (String saved : ocrRecords.keySet())
+                if (saved.startsWith(cfg.language + "\t") && saved.split("\t", 5)[4].equalsIgnoreCase(f.getPath())) {
+                    replaces = true;
+                    break;
+                }
+            if (!replaces) throw new OcrCapacity();
+        }
+        OcrWorker.IdlePage page;
+        try (SpaceMonitor monitor = new SpaceMonitor()) {
+            page = reader.read(f, request, cfg.language, gate);
+            gate.run();
+            check();
+            if (!key.equals(id(f)) || !canRead(f)) throw new IOException("文件正在变更");
+            OcrText result;
+            if (page.text == null) {
+                // An older prefix or sparse selection did not include a physical page count.
+                result = cachedOcr(key);
+                if (result == null || request.numbers[0] <= page.total)
+                    throw new IOException("无法核对 PDF 页数。");
+            } else {
+                result = OcrText.create(key, page.text, request);
+            }
+            if (OcrPages.pdf(f)) result = result.withTotal(key, page.total);
+            storeOcr(key, result, gate);
+        }
+        OcrFailure.update(f, request, null);
+        return page.text != null;
     }
 
     static String recognize(File f) throws Exception { return recognize(f, ""); }

@@ -91,6 +91,7 @@ final class DeskActions extends DeskUI {
         p.addSeparator();
         item(p, "解析失败与重试", !busy && !querying, ResourcePanel::failures);
         item(p, "资源监控", true, () -> ResourcePanel.show(frame));
+        item(p, SharePanel.activeSession() ? "管理共享   ·   已开启" : "网页与局域网搜索", true, () -> SharePanel.show(frame));
         openMenu(p, menu);
     }
 

@@ -89,6 +89,8 @@ final class LibraryStatus {
             for (File root : new File[]{store, new File(store, "Ansj")}) {
                 ix += DeskLibrary.bytes(new File(root, "indexes"));
                 cached += DeskLibrary.bytes(new File(root, "ocr.gz"));
+                cached += DeskLibrary.bytes(new File(root, "ocr-failures.dat"));
+                cached += DeskLibrary.bytes(new File(root, "ocr-queue.dat"));
                 scratch += DeskLibrary.bytes(new File(root, "temp"));
             }
             indexes = ix;

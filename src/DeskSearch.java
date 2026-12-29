@@ -11,7 +11,7 @@ final class DeskSearch extends DeskLibrary {
 
     interface Filter { boolean accept(File file, long modified, long bytes); }
     static final class Options {
-        boolean caseSensitive, wholeWords, smart;
+        boolean caseSensitive, wholeWords, smart, autoContinue, hanVariants, idVariants;
         int resultLimit = LIMIT;
         Consumer<List<DeskUI.Hit>> quick;
         String exclude = "", filterKey = "";
@@ -78,7 +78,7 @@ final class DeskSearch extends DeskLibrary {
 
     static String context(String text, int start, int end) {
         int left = Math.max(0, start - 9);
-        int right = Math.min(text.length(), Math.max(start + 65, end));
+        int right = Math.min(text.length(), Math.max(start + 65, Math.min(start + 256, end)));
         if (left > 0 && Character.isLowSurrogate(text.charAt(left))) --left;
         if (right < text.length() && Character.isLowSurrogate(text.charAt(right))) --right;
         return (left == 0 ? "" : "…") + text.substring(left, right).replaceAll("\\s+", " ").trim()
@@ -129,17 +129,17 @@ final class DeskSearch extends DeskLibrary {
         long start = System.nanoTime();
         checkActive();
         effectiveMode = SearchQuery.choose(term, mode, options);
+        hitLimit = Math.max(1, Math.min(LIMIT, options.resultLimit));
         if (!validScope(scope)) {
             if (options.cursor != null) throw changed();
             note = "此目录不在已配置的范围内，或当前不可用";
             if (progress != null) progress.accept(100);
         } else if (effectiveMode == Config.PHRASE || effectiveMode == Config.ADVANCED) {
-            hitLimit = Math.max(1, Math.min(LIMIT, options.resultLimit));
-            if (options.cursor == null) indexed(term, stale, names, options.filter, scope);
+            if (options.cursor == null) indexed(term, stale, names, options, scope);
             boolean smart = effectiveMode == Config.PHRASE && options.smart && hitLimit == LIMIT
                     && term.length() <= FragmentSearch.MAX_LENGTH
                     && term.codePointCount(0, term.length()) >= 2 && term.codePoints().anyMatch(Character::isLetterOrDigit);
-            if (smart && hits.size() <= SMART_HITS && !truncated) {
+            if (smart && (options.autoContinue || hits.size() <= SMART_HITS) && !truncated) {
                 supplemented = true;
                 if (options.cursor == null && options.quick != null) {
                     checkActive();
@@ -165,6 +165,9 @@ final class DeskSearch extends DeskLibrary {
         }
         checkActive();
         if (truncated && note.isEmpty()) note = "结果已达上限，请缩小检索范围";
+        if (options.hanVariants && effectiveMode != Config.ADVANCED && effectiveMode != Config.REGEX
+                && term.codePoints().anyMatch(FragmentSearch::han) && !SearchVariants.available())
+            note += (note.isEmpty() ? "" : "  ·  ") + "系统简繁转换不可用，已按原字搜索";
         totalSkipped = Math.max(totalSkipped, report.total());
         if (missing > 0) note += (note.isEmpty() ? "" : "  ·  ") + "已跳过 " + missing + " 个失效路径，请更新索引";
         ms = (System.nanoTime() - start) / 1_000_000;
@@ -182,13 +185,13 @@ final class DeskSearch extends DeskLibrary {
         return new IllegalArgumentException("搜索条件已变化，请重新搜索。");
     }
 
-    private Map<File, String> recognized(File scope, Set<String> stale, Filter filter, String literal) {
+    private Map<File, String> recognized(File scope, Set<String> stale, Filter filter, FragmentSearch.Needle literal) {
         if (!cfg.ocr || cache.isEmpty()) return Collections.emptyMap();
         Map<File, String> text = new LinkedHashMap<>();
         for (Map.Entry<String, String> x : cache.entrySet()) {
             checkActive();
             // Reject nonmatching OCR text in memory before probing the source file.
-            if (literal != null && findOcr(x.getValue(), literal) == null) continue;
+            if (literal != null && literal.find(x.getValue(), 0, this::checkActive) == null) continue;
             String[] parts = x.getKey().split("\t", 5);
             if (parts.length != 5 || stale.contains(parts[4])) continue;
             File f = new File(parts[4]);
@@ -209,7 +212,8 @@ final class DeskSearch extends DeskLibrary {
         Cursor prev = options.cursor;
         List<Object> request = Arrays.asList(term, mode, effectiveMode, scope, options.exclude,
             options.caseSensitive, options.wholeWords, supplemented, options.filterKey, options.filter != null,
-            cfg.analyzer, cfg.ocr, cfg.language, cfg.pages, cfg.include, cfg.exclude);
+            cfg.analyzer, cfg.ocr, cfg.language, cfg.pages, cfg.include, cfg.exclude,
+            cfg.archives, options.hanVariants, options.idVariants, hitLimit);
         if (prev != null && !prev.request.equals(request)) throw changed();
         SearchQuery query = new SearchQuery(term, effectiveMode, options);
         Set<File> seen = prev == null ? new HashSet<>() : new HashSet<>(prev.seen);
@@ -218,7 +222,7 @@ final class DeskSearch extends DeskLibrary {
         int before = hits.size();
         int batches = prev == null ? 1 : prev.batches + 1;
         int previousChecks = prev == null ? 0 : prev.checked;
-        FragmentSearch.Result result = FragmentSearch.run(query, stale, LIMIT - seen.size(), cancelled, progress,
+        FragmentSearch.Result result = FragmentSearch.run(query, stale, hitLimit - seen.size(), cancelled, progress,
             scope, options.filter, names, supplemented ? Collections.emptyMap() : recognized(scope, stale, options.filter, null),
             prev == null ? null : prev.position, seen,
             supplemented && prev == null ? SMART_CHECKS : TOTAL_CHECKS - previousChecks, supplemented && prev == null);
@@ -247,7 +251,7 @@ final class DeskSearch extends DeskLibrary {
         }
         if (supplemented) supplements = (prev == null ? 0 : prev.supplements) + hits.size() - before;
         if (result.next != null) {
-            if (seen.size() >= LIMIT) note = "结果已达 " + LIMIT + " 份，请缩小检索范围";
+            if (seen.size() >= hitLimit) note = "结果已达 " + hitLimit + " 份，请缩小检索范围";
             else if (totalChecked >= TOTAL_CHECKS) note = "已达累计核验上限 " + TOTAL_CHECKS + " 份，请缩小范围";
             else if (batches >= BATCHES) note = "已达 " + BATCHES + " 批，请缩小范围";
             else next = new Cursor(result.next, seen, request, totalChecked, totalSkipped, batches, supplements, report);
@@ -257,17 +261,27 @@ final class DeskSearch extends DeskLibrary {
     }
 
     // Apply the directory before collecting hits so other roots cannot consume the result limit.
-    private void indexed(String term, Set<String> stale, List<String> names, Filter filter, File scope) throws Exception {
-        String q = effectiveMode == Config.PHRASE ? "\"" + term.replace("\\", "\\\\").replace("\"", "\\\"") + "\"" : term;
-        for (Object d : query(q)) {
+    private void indexed(String term, Set<String> stale, List<String> names, Options options, File scope) throws Exception {
+        Filter filter = options.filter;
+        boolean phrase = effectiveMode == Config.PHRASE;
+        for (String input : SearchVariants.spellings(term, phrase && options.hanVariants)) {
             checkActive();
-            if (hits.size() >= hitLimit) { truncated = true; break; }
-            if (scope != null && !new File("" + call(d, "getPathStr")).toPath().startsWith(scope.toPath())) continue;
-            DeskUI.Hit h = new DeskUI.Hit(d);
-            if (!stale.contains(h.path)) add(h, filter);
-            else if (valid(h.path)) report.add(new File(h.path), SearchReport.CHANGED);
+            String q = phrase ? "\"" + input.replace("\\", "\\\\").replace("\"", "\\\"") + "\"" : input;
+            for (Object d : query(q)) {
+                checkActive();
+                if (hits.size() >= hitLimit) { truncated = true; break; }
+                if (scope != null && !new File("" + call(d, "getPathStr")).toPath().startsWith(scope.toPath())) continue;
+                DeskUI.Hit h = new DeskUI.Hit(d);
+                if ("ZIP".equals(h.ext) && !FormatSupport.current((String)call(d, "getParserName"))) continue;
+                if (!term.equals(input)) h.matchTerm = input;
+                if (!stale.contains(h.path)) add(h, filter);
+                else if (valid(h.path)) report.add(new File(h.path), SearchReport.CHANGED);
+            }
+            if (truncated) break;
         }
         if (effectiveMode == Config.ADVANCED || truncated) return;
+        FragmentSearch.Needle literal = new FragmentSearch.Needle(term, false, false,
+            options.hanVariants, options.idVariants);
         for (String row : names) {
             checkActive();
             int end = row.indexOf('\t');
@@ -275,19 +289,22 @@ final class DeskSearch extends DeskLibrary {
             File file = new File(row.substring(0, end));
             if (scope != null && !file.toPath().startsWith(scope.toPath())) continue;
             if (hits.size() >= hitLimit) { truncated = true; break; }
-            if (!FragmentSearch.contains(file.getName(), term) || stale.contains(file.getPath())) continue;
+            int[] range = literal.find(file.getName(), 0);
+            if (range == null || stale.contains(file.getPath())) continue;
             try {
                 String[] fields = row.split("\t");
                 if (fields.length < 3) continue;
                 DeskUI.Hit h = new DeskUI.Hit(fields[0], Long.parseLong(fields[1]), Long.parseLong(fields[2]));
                 h.source = "文件名";
+                h.matchTerm = file.getName().substring(range[0], range[1]);
                 add(h, filter);
             } catch (NumberFormatException ignored) {}
         }
         if (truncated || hitLimit != LIMIT && hits.size() == hitLimit) return;
-        for (Map.Entry<File, String> x : recognized(scope, stale, filter, term).entrySet()) {
+        if (term.indexOf('\f') >= 0) return;
+        for (Map.Entry<File, String> x : recognized(scope, stale, filter, literal).entrySet()) {
             checkActive();
-            int[] range = DeskLibrary.findOcr(x.getValue(), term);
+            int[] range = literal.find(x.getValue(), 0, this::checkActive);
             if (range == null) continue;
             File f = x.getKey();
             DeskUI.Hit h = paths.get(f.getPath());
@@ -300,6 +317,9 @@ final class DeskSearch extends DeskLibrary {
             for (int i = 0; i < range[0]; i++) if (x.getValue().charAt(i) == '\f') index++;
             h.ocrPage = DeskLibrary.ocrPage(f, index);
             if (h.inline == null) h.inline = context(x.getValue(), range[0], range[1]);
+            // The OCR preview takes priority over an index hit. Keep its
+            // original spelling even if the indexed body used another form.
+            if (range[1] - range[0] <= 1024) h.matchTerm = x.getValue().substring(range[0], range[1]);
             if (h.doc == null && (h.preview == null || "文件名".equals(h.source))) {
                 h.source = "OCR";
                 h.preview = null;

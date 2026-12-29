@@ -19,6 +19,8 @@ import org.apache.lucene.search.*;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.BytesRefBuilder;
+import org.apache.lucene.util.CharsRefBuilder;
 
 /**
  * Literal fragments against an existing DocFetcher index, on the search worker.
@@ -93,29 +95,52 @@ final class FragmentSearch extends DeskLibrary {
     // One KMP table per query, reused over filenames and candidates. The ring
     // tracks original offsets even for supplementary characters and newlines.
     static final class Needle {
-        private final boolean sensitive, whole;
+        private final boolean sensitive, whole, hanVariants, idVariants;
         final int[] chars, prefix, offsets;
         int length;
 
         Needle(String term) { this(term, false, false); }
 
         Needle(String term, boolean sensitive, boolean whole) {
+            this(term, sensitive, whole, false, false);
+        }
+
+        Needle(String term, boolean sensitive, boolean whole, boolean hanVariants, boolean idVariants) {
             this.sensitive = sensitive;
             this.whole = whole;
+            this.hanVariants = hanVariants && term.codePoints().anyMatch(FragmentSearch::han);
+            this.idVariants = idVariants && SearchVariants.number(term);
             chars = new int[term.length()];
             prefix = new int[term.length()];
             offsets = new int[term.length()];
             for (int i = 0; i < term.length();) {
-                if (Character.isWhitespace(term.charAt(i))) i = join(term, i);
+                if (Character.isWhitespace(term.charAt(i))) i = skipBreak(term, i);
                 int cp = term.codePointAt(i);
                 i += Character.charCount(cp);
-                chars[length++] = sensitive ? cp : fold(cp);
+                chars[length++] = normalize(cp);
             }
             for (int i = 1, n = 0; i < length; i++) {
                 while (n > 0 && chars[i] != chars[n]) n = prefix[n - 1];
                 if (chars[i] == chars[n]) n++;
                 prefix[i] = n;
             }
+        }
+
+        private int skipBreak(String text, int at) {
+            int joined = join(text, at);
+            return idVariants && joined == at ? SearchVariants.wrap(text, at) : joined;
+        }
+
+        private int normalize(int cp) {
+            if (hanVariants) cp = SearchVariants.simplified(cp);
+            if (idVariants) cp = SearchVariants.width(cp);
+            return sensitive ? cp : fold(cp);
+        }
+
+        boolean equivalent(Needle other) {
+            if (length != other.length) return false;
+            for (int i = 0; i < length; i++) if (chars[i] != other.chars[i]) return false;
+            return true;
         }
 
         int[] find(String text, int from) { return find(text, from, null); }
@@ -125,12 +150,12 @@ final class FragmentSearch extends DeskLibrary {
             int ring = 0, matched = 0, steps = 0;
             for (int i = Math.max(0, from); i < text.length();) {
                 if (check != null && (++steps & 4095) == 0) check.run();
-                if (Character.isWhitespace(text.charAt(i))) i = join(text, i);
+                if (Character.isWhitespace(text.charAt(i))) i = skipBreak(text, i);
                 offsets[ring++] = i;
                 if (ring == length) ring = 0;
                 int cp = text.codePointAt(i);
                 i += Character.charCount(cp);
-                if (!sensitive) cp = fold(cp);
+                cp = normalize(cp);
                 while (matched > 0 && cp != chars[matched]) matched = prefix[matched - 1];
                 if (cp == chars[matched] && ++matched == length) {
                     if (!whole || boundaries(text, offsets[ring], i)) return new int[]{offsets[ring], i};
@@ -194,8 +219,26 @@ final class FragmentSearch extends DeskLibrary {
     static final class Plan {
         final Query phrase;
         final BytesRef[] anchors;
+        final boolean foldHanTokens, foldIdTokens;
 
         Plan(String term, int analyzer) {
+            this(term, analyzer, false, false);
+        }
+
+        Plan(String term, int analyzer, boolean hanVariants, boolean idVariants) {
+            foldHanTokens = hanVariants && analyzer != 0;
+            foldIdTokens = idVariants;
+            if (foldHanTokens || foldIdTokens) {
+                StringBuilder normalized = new StringBuilder(term.length());
+                for (int i = 0; i < term.length();) {
+                    int cp = term.codePointAt(i);
+                    i += Character.charCount(cp);
+                    if (foldHanTokens) cp = SearchVariants.simplified(cp);
+                    if (foldIdTokens) cp = SearchVariants.width(cp);
+                    normalized.appendCodePoint(cp);
+                }
+                term = normalized.toString();
+            }
             List<Query> clauses = new ArrayList<>();
             Set<String> partial = new LinkedHashSet<>();
             for (int i = 0; i < term.length();) {
@@ -206,7 +249,16 @@ final class FragmentSearch extends DeskLibrary {
                     i += Character.charCount(term.codePointAt(i));
                 String run = term.substring(begin, i);
                 if (group == 1) {
-                    if (analyzer == 0) {
+                    if (analyzer == 0 && hanVariants) {
+                        // Synonyms per position keep mixed-script matching
+                        // linear, even when each character has several forms.
+                        MultiPhraseQuery.Builder phrase = new MultiPhraseQuery.Builder();
+                        run.codePoints().limit(24).forEach(point -> phrase.add(
+                            SearchVariants.alternatives(point).codePoints()
+                                .mapToObj(ch -> new Term(FIELD, new String(Character.toChars(ch))))
+                                .toArray(Term[]::new)));
+                        clauses.add(phrase.build());
+                    } else if (analyzer == 0) {
                         String[] words = run.codePoints().limit(24).mapToObj(Character::toChars)
                             .map(String::new).toArray(String[]::new);
                         clauses.add(new PhraseQuery(FIELD, words));
@@ -247,7 +299,8 @@ final class FragmentSearch extends DeskLibrary {
                 if (selected.isEmpty()) return selected;
             }
             if (anchors.length == 0) return selected;
-            BitSet[] documents = postings(reader, cancelled, phrase == null ? null : selected, anchors);
+            BitSet[] documents = postings(reader, cancelled, phrase == null ? null : selected, anchors,
+                foldHanTokens, foldIdTokens);
             for (int i = 1; i < documents.length; i++) documents[0].and(documents[i]);
             return documents[0];
         }
@@ -301,6 +354,36 @@ final class FragmentSearch extends DeskLibrary {
 
         private static BitSet[] postings(IndexReader reader, BooleanSupplier cancelled, BitSet selected,
                                          BytesRef[] anchors) throws IOException {
+            return postings(reader, cancelled, selected, anchors, false, false);
+        }
+
+        // Normalize only non-ASCII terms, reusing two scratch buffers for
+        // the entire dictionary. Do not copy matching document bodies here.
+        private static BytesRef normalized(BytesRef token, boolean han, boolean ids,
+                                            CharsRefBuilder chars, BytesRefBuilder bytes) {
+            int end = token.offset + token.length;
+            for (int i = token.offset; i < end; i++) {
+                if (token.bytes[i] >= 0) continue;
+                chars.copyUTF8Bytes(token);
+                boolean changed = false;
+                for (int j = 0; j < chars.length(); j++) {
+                    char c = chars.charAt(j);
+                    if (c < 128) continue;
+                    int mapped = han ? SearchVariants.simplified(c) : c;
+                    if (ids) mapped = SearchVariants.width(mapped);
+                    if (mapped == c) continue;
+                    chars.setCharAt(j, (char)Character.toLowerCase(mapped));
+                    changed = true;
+                }
+                if (!changed) return token;
+                bytes.copyChars(chars.chars(), 0, chars.length());
+                return bytes.get();
+            }
+            return token;
+        }
+
+        private static BitSet[] postings(IndexReader reader, BooleanSupplier cancelled, BitSet selected,
+                                         BytesRef[] anchors, boolean han, boolean ids) throws IOException {
             BitSet[] documents = new BitSet[anchors.length];
             for (int i = 0; i < documents.length; i++) documents[i] = new BitSet();
             Terms terms = MultiFields.getTerms(reader, FIELD);
@@ -308,12 +391,15 @@ final class FragmentSearch extends DeskLibrary {
             TermsEnum cursor = terms.iterator();
             PostingsEnum postings = null;
             Bits live = MultiFields.getLiveDocs(reader);
+            CharsRefBuilder chars = new CharsRefBuilder();
+            BytesRefBuilder bytes = new BytesRefBuilder();
             int count = 0;
             for (BytesRef token = cursor.next(); token != null; token = cursor.next()) {
                 if ((count++ & 511) == 0) poll(cancelled);
+                BytesRef key = han || ids ? normalized(token, han, ids, chars, bytes) : token;
                 int hits = 0;
                 for (int i = 0; i < anchors.length; i++)
-                    if (contains(token, anchors[i])) hits |= 1 << i;
+                    if (contains(key, anchors[i])) hits |= 1 << i;
                 if (hits == 0) continue;
                 postings = cursor.postings(postings, PostingsEnum.NONE);
                 for (int id = postings.nextDoc(); id != PostingsEnum.NO_MORE_DOCS; id = postings.nextDoc()) {
@@ -376,6 +462,7 @@ final class FragmentSearch extends DeskLibrary {
     private long remaining = MAX_BYTES;
     private final long started = System.nanoTime();
     private FragmentSlides slides;
+    private FormatBinary formatBinary;
 
     private FragmentSearch(SearchQuery query, Set<String> stale, int limit, BooleanSupplier cancel,
                            IntConsumer progress, File scope, DeskSearch.Filter filter,
@@ -397,7 +484,7 @@ final class FragmentSearch extends DeskLibrary {
         this.ocr = ocr;
         this.seen = seen;
         this.allowance = Math.min(allowance, MAX_CHECKS);
-        plan = new Plan(query.anchor, cfg.analyzer);
+        plan = new Plan(query.anchor, cfg.analyzer, query.hanVariants, query.idVariants);
     }
 
     private void checkQuery() { poll(cancelled); }
@@ -617,22 +704,28 @@ final class FragmentSearch extends DeskLibrary {
     }
 
     private String verify(File file, Document doc, Object config, String parser) throws Exception {
-        if (parser == null || parser.equals("FilenameParser")) {
+        String name = file.getName();
+        boolean extension = FormatSupport.supported(file);
+        if (name.regionMatches(true, name.length() - 4, ".zip", 0, 4)
+                && (parser == null || !FormatSupport.current(parser))) {
             if (query.contextual) record(file, query.evaluate(file, null, ocr.get(file), true, this::checkQuery));
             return null;
         }
-        String name = file.getName();
+        if (!extension && (parser == null || parser.equals("FilenameParser"))) {
+            if (query.contextual) record(file, query.evaluate(file, null, ocr.get(file), true, this::checkQuery));
+            return null;
+        }
         long length = file.length(), modified = file.lastModified();
         if (length > MAX_DOCUMENT) { skip(file, SearchReport.TOO_LARGE); return null; }
         if (!Long.toString(length).equals(doc.get("size")) || !Long.toString(modified).equals(doc.get("last_modified"))) {
             skip(file, SearchReport.CHANGED);
             return null;
         }
-        if (parser.startsWith("MSExcel") && length > cfg.preview * MB) {
+        if (!extension && parser.startsWith("MSExcel") && length > cfg.preview * MB) {
             skip(file, SearchReport.EXCEL);
             return null;
         }
-        if (!SUPPORTED_PARSER.matcher(parser).matches() || !SUPPORTED_NAME.matcher(name).matches()) {
+        if (!extension && (!SUPPORTED_PARSER.matcher(parser).matches() || !SUPPORTED_NAME.matcher(name).matches())) {
             skip(file, SearchReport.FORMAT);
             return null;
         }
@@ -640,6 +733,19 @@ final class FragmentSearch extends DeskLibrary {
         if (length > remaining) return "本批候选文件大小已达上限 128 MB";
         result.checked++;
         remaining -= length;
+        // Extraction can depend on the extension and the current set of ZIP
+        // exclusions. Never reuse another file's cache, even for equal bytes.
+        if (extension) {
+            if (formatBinary == null) formatBinary = new FormatBinary();
+            String text = FormatSupport.extract(file, formatBinary, cancelled);
+            checkQuery();
+            if (text == null || file.length() != length || file.lastModified() != modified || !canRead(file)) {
+                skip(file, text == null ? SearchReport.PARSE : SearchReport.CHANGED);
+                return null;
+            }
+            record(file, query.evaluate(file, text, ocr.get(file), false, this::checkQuery));
+            return null;
+        }
         String body = null;
         if (parser.contains("2007") || parser.startsWith("OpenOffice")) {
             try (ZipFile zip = new ZipFile(file)) {
@@ -775,6 +881,8 @@ final class FragmentSearch extends DeskLibrary {
                 run.result.next = new Position(run, null, 0, 0, new BitSet());
                 run.truncate("首批补查已暂停，可继续核验");
             } else run.truncate("筛选候选已达 " + MAX_SECONDS + " 秒，请缩小检索范围");
+        } finally {
+            if (run.formatBinary != null) run.formatBinary.close();
         }
         if (run.result.reused > 0) run.result.note += (run.result.note.isEmpty() ? "" : "  ·  ")
                 + "复用 " + run.result.reused + " 份相同正文";

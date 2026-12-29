@@ -44,7 +44,7 @@ final class RichWorkbook extends EngineBridge {
         }
         void matches(VisualPage result, String term) {
             if (term.isEmpty()) return;
-            FragmentSearch.Needle needle = new FragmentSearch.Needle(term);
+            FragmentSearch.Needle needle = PreviewMatch.needle(term);
             for (int r = 0; r < rows.size(); r++) {
                 int row = rows.get(r);
                 for (Map.Entry<Integer, String> cell : data.get(row).entrySet()) {

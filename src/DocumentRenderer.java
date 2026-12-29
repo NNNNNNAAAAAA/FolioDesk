@@ -30,7 +30,7 @@ public final class DocumentRenderer {
 
     static boolean picture(String type) { return type.matches("PNG|BMP|JPE?G|TIFF?|GIF"); }
     static boolean supports(String type) {
-        return picture(type) || type.matches("PDF|DOCX?|XLSX?|TXT|CSV|MD|LOG");
+        return picture(type) || type.matches("PDF|PPTX|DOCX?|XLSX?|TXT|CSV|MD|LOG");
     }
 
     /** JPEG readers return sensor pixels. Respect the same EXIF orientation as Windows OCR. */

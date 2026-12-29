@@ -96,7 +96,7 @@ final class RichDocument extends EngineBridge {
             attr.addAttribute(TextAttribute.FOREGROUND, color, run.from, run.to);
         }
         LineBreakMeasurer breaker = new LineBreakMeasurer(attr.getIterator(), sample.getFontRenderContext());
-        FragmentSearch.Needle needle = term.isEmpty() ? null : new FragmentSearch.Needle(term);
+        FragmentSearch.Needle needle = term.isEmpty() ? null : PreviewMatch.needle(term);
         int[] range = needle == null ? null : needle.find(text, 0);
         VisualPage.Spot active = null;
         if (heading > 0) y += 12;
@@ -167,7 +167,7 @@ final class RichDocument extends EngineBridge {
                     g.setColor(INK);
                     g.drawString(visible, left + 8, top + 32);
                 });
-                int[] range = term.isEmpty() ? null : FragmentSearch.find(value, term, 0);
+                int[] range = term.isEmpty() ? null : PreviewMatch.needle(term).find(value, 0);
                 if (range != null) {
                     VisualPage.Spot spot = hit("表格  " + value.substring(Math.max(0, range[0] - 12)));
                     if (spot != null) spot.box(new Rectangle(left, top, step, 49));

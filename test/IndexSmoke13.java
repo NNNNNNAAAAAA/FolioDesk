@@ -43,8 +43,15 @@ public final class IndexSmoke13 {
             monitor.endUpdate(true, t);
             File a = one.resolve("simple.txt").toFile();
             File b = two.resolve("gamma.txt").toFile();
+            DeskLibrary.cfg.watch = true;
             monitor.changed(a, t);
             monitor.changed(a, t);
+            expect(monitor.fast() && !monitor.due(t + TimeUnit.SECONDS.toNanos(14)), "fast watch coalescing");
+            expect(monitor.due(t + TimeUnit.SECONDS.toNanos(16)), "fast watch deadline");
+            monitor.changed(a, t + TimeUnit.SECONDS.toNanos(16));
+            expect(!monitor.due(t + TimeUnit.SECONDS.toNanos(19)), "save still settling");
+            expect(monitor.due(t + TimeUnit.SECONDS.toNanos(21)), "settled watch");
+            DeskLibrary.cfg.watch = false;
             IndexDelta first = monitor.beginUpdate();
             expect(first != null && first.files.equals(Collections.singleton(a)), "coalesced watch");
             monitor.changed(b, t);
@@ -154,6 +161,20 @@ public final class IndexSmoke13 {
         expect(hits("alpha") == 0 && hits("delta") == 1 && hits("beta") == 1 && hits("novel") == 1 &&
             hits("gamma") == 0 && DeskLibrary.count() == 6, "add, modify, move, remove");
         expect(IndexMaintenance.inspect(false, () -> false).issues == 0, "delta check");
+        long skipped = IndexReuse.saved();
+        IndexDelta noisy = new IndexDelta(Collections.singleton(first));
+        DeskLibrary.update(noisy);
+        expect(DeskLibrary.appliedDelta == noisy && noisy.files.isEmpty()
+                && IndexReuse.saved() == skipped + 1 && hits("delta") == 1, "same content skips duplicate notification");
+        put(first.toPath(), "theta 合同");
+        Files.setLastModifiedTime(first.toPath(), preserved);
+        DeskLibrary.update(new IndexDelta(Collections.singleton(first)));
+        expect(hits("theta") == 1 && hits("delta") == 0, "backdated same-size update bypasses memo");
+        put(first.toPath(), "delta 合同");
+        Files.setLastModifiedTime(first.toPath(), preserved);
+        DeskLibrary.update(new IndexDelta(Collections.singleton(first)));
+        expect(hits("theta") == 0 && hits("delta") == 1, "round trip same-size delta");
+        System.out.println("PASS: fast debounce, identical notification and backdated rewrite");
         DeskLibrary.update();
         expect(hits("delta") == 1 && hits("novel") == 1 && DeskLibrary.count() == 6, "native compatibility");
         File nested = put(one.resolve("created/next.txt"), "nested folder");

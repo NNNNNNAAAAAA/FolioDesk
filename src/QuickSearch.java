@@ -193,6 +193,8 @@ final class QuickSearch extends DeskUI {
                 DeskSearch.Options o = new DeskSearch.Options();
                 o.resultLimit = 12;
                 o.smart = false;
+                o.hanVariants = cfg.hanVariants;
+                o.idVariants = cfg.idVariants;
                 query.run(q, Config.PHRASE, stale, names, n -> {}, null, o);
                 if (sequence != id) return;
                 List<Hit> rows = new ArrayList<>(query.hits);

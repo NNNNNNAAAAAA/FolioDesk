@@ -108,7 +108,7 @@ foreach ($doc in @('VERSION','START.txt')) { Copy-Item -LiteralPath (Join-Path $
 $source = Join-Path $bundle 'source'
 foreach ($d in @('src','test','packaging','docs')) { [void][IO.Directory]::CreateDirectory((Join-Path $source $d)) }
 # Both README copies reference the same synthetic demo. Never package a desktop capture.
-$readme = [IO.File]::ReadAllText((Join-Path $root 'README.md')).Replace('(docs/search.png)', '(source/docs/search.png)')
+$readme = [IO.File]::ReadAllText((Join-Path $root 'README.md')).Replace('(docs/', '(source/docs/')
 [IO.File]::WriteAllText((Join-Path $bundle 'README.md'), $readme)
 foreach ($path in @('build.ps1','README.md','docs\search.png','THIRD_PARTY.md','LICENSE','src\DeskOCR.ps1','test\Smoke.java',
     'test\IndexSmoke.java', 'test\FragmentSmoke.java', 'test\WorkflowSmoke.java',
@@ -116,6 +116,8 @@ foreach ($path in @('build.ps1','README.md','docs\search.png','THIRD_PARTY.md','
     'test\DeskSmoke16.java', 'test\IndexSmoke16.java', 'test\SearchSmoke16.java', 'test\PreviewSmoke.java',
     'test\SearchStress16.java','test\OcrSettings17.java','test\OcrFusion17.java',
     'test\OcrSession17.java','test\OcrMultilingual17.java','test\StartupSmoke18.java',
+    'docs\formats.md','docs\sharing.md','test\SearchSmoke24.java','test\OcrBackground21.java',
+    'test\FormatSmoke22.java','test\PreviewSmoke23.java','test\ShareSmoke24.java',
     'test\Acceptance.java', 'test\AcceptanceCorpus.java', 'test\acceptance.ps1',
     'packaging\Portable.cs','packaging\VERSION','packaging\START.txt','packaging\release.ps1','packaging\RELEASE.md')) {
     Copy-Item -LiteralPath (Join-Path $root $path) -Destination (Join-Path $source $path)

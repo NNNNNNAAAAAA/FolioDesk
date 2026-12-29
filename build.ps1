@@ -27,7 +27,8 @@ $tests = @('Smoke')
 if ($TestAll) {
     $tests += @('FragmentSmoke', 'IndexSmoke', 'WorkflowSmoke', 'OcrSmoke', 'SearchSmoke', 'IndexSmoke13', 'WorkspaceSmoke',
         'IndexSmoke16', 'SearchSmoke16', 'PreviewSmoke', 'DeskSmoke16', 'StartupSmoke18',
-        'OcrSettings17', 'OcrFusion17', 'OcrSession17', 'OcrMultilingual17')
+        'OcrSettings17', 'OcrFusion17', 'OcrSession17', 'OcrMultilingual17',
+        'SearchSmoke24', 'OcrBackground21', 'FormatSmoke22', 'PreviewSmoke23', 'ShareSmoke24')
 }
 elseif ($TestOcr) { $tests += 'OcrSmoke' }
 $files = @(Get-ChildItem -LiteralPath $src -Filter '*.java' -File | ForEach-Object { $_.FullName })

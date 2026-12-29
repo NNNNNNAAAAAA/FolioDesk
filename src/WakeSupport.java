@@ -94,6 +94,7 @@ final class WakeSupport {
             return;
         }
         if (DeskUI.settings) { showSearch(); return; }
+        SharePanel.stopSession();
         if (hotkey != null) hotkey.close();
         removeTray();
         System.exit(0);

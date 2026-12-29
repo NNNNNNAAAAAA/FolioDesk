@@ -4,16 +4,23 @@ import java.util.*;
 
 /** One cache record per file version and language. A sparse page list avoids empty placeholder pages. */
 final class OcrText {
-    private static final int MAX_PAGES = 512;
+    static final int MAX_PAGES = 512, MAX_CHARS = 512 * 1024;
+    // Zero for older caches and manual requests with an unknown page count.
+    final int total;
     final String key, text;
     private final int[] pages;
     private final int covered; // a successful prefix request may have stopped at EOF
 
     private OcrText(String key, String text, int[] pages, int covered) {
+        this(key, text, pages, covered, 0);
+    }
+
+    private OcrText(String key, String text, int[] pages, int covered, int total) {
         this.key = key;
         this.text = text;
         this.pages = pages;
         this.covered = covered;
+        this.total = total;
     }
 
     static String keyWith(String key, String descriptor) {
@@ -21,14 +28,57 @@ final class OcrText {
         return key.substring(0, start) + descriptor + key.substring(key.indexOf('\t', start));
     }
 
+    // Small entries keep their old DataOutput.writeUTF representation. Larger
+    // per-file results are bounded sequences of UTF chunks within one gzip member.
+    void write(DataOutputStream out) throws IOException {
+        if (text.length() <= OcrWorker.MAX_TEXT) {
+            out.writeUTF(key);
+            out.writeUTF(text);
+            return;
+        }
+        out.writeUTF(keyWith(key, "~" + key.split("\t", 3)[1]));
+        out.writeInt(text.length());
+        for (int i = 0; i < text.length(); i += OcrWorker.MAX_TEXT)
+            out.writeUTF(text.substring(i, Math.min(i + OcrWorker.MAX_TEXT, text.length())));
+    }
+
+    static String readValue(DataInputStream in, String[] fields) throws IOException {
+        if (!fields[1].startsWith("~")) {
+            String value = in.readUTF();
+            if (value.length() > OcrWorker.MAX_TEXT) throw invalid();
+            return value;
+        }
+        int length = in.readInt();
+        if (length <= OcrWorker.MAX_TEXT || length > MAX_CHARS || !OcrPages.pdf(new File(fields[4])))
+            throw invalid();
+        StringBuilder text = new StringBuilder(length);
+        while (text.length() < length) {
+            String part = in.readUTF();
+            if (part.length() != Math.min(OcrWorker.MAX_TEXT, length - text.length())) throw invalid();
+            text.append(part);
+        }
+        fields[1] = fields[1].substring(1);
+        return text.toString();
+    }
+
     static OcrText decode(String[] fields, String key, String text) throws IOException {
         boolean pdf = OcrPages.pdf(new File(fields[4]));
-        int count = 1;
-        for (int i = 0; i < text.length(); i++) if (text.charAt(i) == '\f') count++;
+        if (text.length() > MAX_CHARS) throw invalid();
+        int count = 1, line = 0;
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) == '\f') { count++; line = 0; }
+            else if (++line > OcrWorker.MAX_TEXT) throw invalid();
+        }
         if (count > MAX_PAGES || (!pdf && count > 1)) throw invalid();
         int[] pages = new int[count];
-        int covered;
+        int covered, total = 0;
         String spec = fields[1];
+        int slash = spec.indexOf('/');
+        if (slash >= 0) {
+            if (!pdf || !spec.startsWith("@") || !spec.substring(slash + 1).matches("[1-9][0-9]{0,8}")) throw invalid();
+            total = Integer.parseInt(spec.substring(slash + 1));
+            spec = spec.substring(0, slash);
+        }
         if (spec.matches("[1-9]|10")) {
             covered = Integer.parseInt(spec);
             if (count > covered) throw invalid();
@@ -46,32 +96,41 @@ final class OcrText {
             for (int i = 0; i < ids.length; i++) {
                 if (!ids[i].matches("0|[1-9][0-9]{0,4}")) throw invalid();
                 pages[i] = Integer.parseInt(ids[i]);
+                if (total > 0 && pages[i] > total) throw invalid();
                 if (pages[i] == 0 ? i != count - 1 : i > 0 && pages[i] <= pages[i - 1]) throw invalid();
             }
         }
-        return new OcrText(key, text, pages, covered);
+        return new OcrText(key, text, pages, covered, total);
     }
 
     private static IOException invalid() { return new IOException("OCR 缓存页码无效"); }
 
     static OcrText create(String key, String value, OcrPages request) throws IOException {
+        if (value.length() > OcrWorker.MAX_TEXT) throw invalid();
         if (request.numbers[0] == 0) return new OcrText(key, value, new int[]{0}, 1);
         int n = value.split("\f", -1).length;
         if (n > request.numbers.length || (request.explicit && n != request.numbers.length)) throw invalid();
-        return encode(key, value, Arrays.copyOf(request.numbers, n), request.explicit ? 0 : request.numbers.length);
+        return encode(key, value, Arrays.copyOf(request.numbers, n), request.explicit ? 0 : request.numbers.length, 0);
     }
 
-    private static OcrText encode(String key, String value, int[] pages, int covered) throws IOException {
-        if (pages.length > MAX_PAGES || value.length() > OcrWorker.MAX_TEXT)
-            throw new IOException("此文件的 OCR 缓存超过 18,000 字或 512 页，已保留原结果。");
+    OcrText withTotal(String key, int count) throws IOException {
+        if (count < 1 || count > 999999999 || (total > 0 && count != total)) throw invalid();
+        return encode(key, text, pages, covered, count);
+    }
+
+    private static OcrText encode(String key, String value, int[] pages, int covered, int total) throws IOException {
+        if (pages.length > MAX_PAGES || value.length() > MAX_CHARS)
+            throw new IOException("此文件的 OCR 缓存超过 524,288 字或 512 页，已保留原结果。");
+        if (total > 0) for (int page : pages) if (page > total) throw invalid();
         // Keep ordinary prefix refreshes readable by older versions too. They
         // cannot distinguish a single page from flattened multi-page text.
-        if (covered >= pages.length && (pages.length > 1 || covered == 1)
+        if (total == 0 && covered >= pages.length && (pages.length > 1 || covered == 1)
                 && hasPrefix(pages, pages.length))
             return new OcrText(keyWith(key, Integer.toString(covered)), value, pages, covered);
         StringJoiner ids = new StringJoiner(",");
         for (int page : pages) ids.add(Integer.toString(page));
-        return new OcrText(keyWith(key, "@" + covered + ":" + ids), value, pages, covered);
+        String spec = "@" + covered + ":" + ids + (total == 0 ? "" : "/" + total);
+        return new OcrText(keyWith(key, spec), value, pages, covered, total);
     }
 
     OcrText merge(OcrText newer, boolean protect) throws IOException {
@@ -85,6 +144,7 @@ final class OcrText {
     }
 
     private OcrText merge(OcrText newer, boolean protect, boolean visible) throws IOException {
+        if (total > 0 && newer.total > 0 && total != newer.total) throw invalid();
         String[] parts = text.split("\f", -1);
         Map<Integer, String> byPage = new TreeMap<>();
         for (int i = 0; i < pages.length; i++) byPage.put(pages[i], parts[i]);
@@ -112,7 +172,8 @@ final class OcrText {
         StringJoiner merged = new StringJoiner("\f");
         for (String segment : byPage.values()) merged.add(segment);
         if (unknown != null) merged.add(unknown);
-        return encode(newer.key, merged.toString(), numbers, Math.max(covered, newer.covered));
+        return encode(newer.key, merged.toString(), numbers, Math.max(covered, newer.covered),
+                newer.total > 0 ? newer.total : total);
     }
 
     private static IOException empty() {
@@ -130,7 +191,24 @@ final class OcrText {
     }
 
     boolean covers(int n) {
-        return covered >= n || hasPrefix(pages, n);
+        return covered >= n || hasPrefix(pages, total > 0 ? Math.min(n, total) : n);
+    }
+
+    /** First missing physical page, including holes in a manual selection. */
+    int nextPage(int limit) {
+        int wanted = total > 0 ? Math.min(total, limit) : limit;
+        int p = 1;
+        for (int page : pages) {
+            if (page != p) break;
+            p++;
+        }
+        return p > wanted ? -1 : p;
+    }
+
+    int counted(int limit) {
+        int n = 0;
+        for (int page : pages) if (page > 0 && page <= limit) n++;
+        return n;
     }
 
     String prefix(int n) {

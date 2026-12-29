@@ -103,7 +103,7 @@ final class VisualPage {
         void locate(VisualPage results, int page, String term, String label) {
             if (term.isEmpty() || text.length() == 0) return;
             String value = text.toString();
-            FragmentSearch.Needle needle = new FragmentSearch.Needle(term);
+            FragmentSearch.Needle needle = PreviewMatch.needle(term);
             int k = 0;
             for (int at = 0; at < value.length();) {
                 int[] range = needle.find(value, at);

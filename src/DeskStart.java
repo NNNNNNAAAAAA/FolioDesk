@@ -34,6 +34,12 @@ public class DeskStart extends EngineBridge {
         int wakeMods = 12;
         String wakeKey = "F";
         boolean ocr = false;
+        boolean ocrIdle = false;
+        int ocrIdlePages = 30;
+        boolean hanVariants = true;
+        boolean idVariants = true;
+        boolean autoContinue = true;
+        boolean archives = false;
         boolean phrase = true;
         static final int PHRASE = 0, FRAGMENT = 1, ADVANCED = 2, AUTO = 3, REGEX = 4, TERMS = 5, PINYIN = 6, FUZZY = 7;
         boolean useJournal = true;
@@ -106,6 +112,12 @@ public class DeskStart extends EngineBridge {
             programUpdates = Boolean.parseBoolean(get("programUpdates", "true"));
             dark = Boolean.parseBoolean(get("dark", "true"));
             ocr = Boolean.parseBoolean(get("ocr", "false"));
+            ocrIdle = Boolean.parseBoolean(get("ocrIdle", "false"));
+            ocrIdlePages = val("ocrIdlePages", 30, 1, 512);
+            hanVariants = Boolean.parseBoolean(get("hanVariants", "true"));
+            idVariants = Boolean.parseBoolean(get("idVariants", "true"));
+            autoContinue = Boolean.parseBoolean(get("autoContinue", "true"));
+            archives = Boolean.parseBoolean(get("archives", "false"));
             phrase = Boolean.parseBoolean(get("phrase", "true"));
             searchMode = val("searchMode", p.isEmpty() ? AUTO : phrase ? PHRASE : ADVANCED, PHRASE, FUZZY);
             useJournal = Boolean.parseBoolean(get("useJournal", "true"));
@@ -203,6 +215,12 @@ public class DeskStart extends EngineBridge {
             p.setProperty("compactIndex", Boolean.toString(compactIndex));
             p.setProperty("quickWindow", Boolean.toString(quickWindow));
             p.setProperty("smartSearch", Boolean.toString(smartSearch));
+            p.setProperty("ocrIdle", Boolean.toString(ocrIdle));
+            p.setProperty("ocrIdlePages", Integer.toString(ocrIdlePages));
+            p.setProperty("hanVariants", Boolean.toString(hanVariants));
+            p.setProperty("idVariants", Boolean.toString(idVariants));
+            p.setProperty("autoContinue", Boolean.toString(autoContinue));
+            p.setProperty("archives", Boolean.toString(archives));
             p.setProperty("instantSearch", Boolean.toString(instantSearch));
             p.setProperty("pruneVersions", Boolean.toString(pruneVersions));
             p.setProperty("cacheMiB", Integer.toString(cacheMiB));
@@ -224,7 +242,7 @@ public class DeskStart extends EngineBridge {
         }
 
         boolean structural(Config b) {
-            return !roots().equals(b.roots()) || !store.equals(b.store) || analyzer != b.analyzer || memory != b.memory || !include.equals(b.include) || !exclude.equals(b.exclude);
+            return !roots().equals(b.roots()) || !store.equals(b.store) || analyzer != b.analyzer || memory != b.memory || archives != b.archives || !include.equals(b.include) || !exclude.equals(b.exclude);
         }
     }
 

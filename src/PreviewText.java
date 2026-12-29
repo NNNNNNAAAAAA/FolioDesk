@@ -30,6 +30,11 @@ final class PreviewText extends DeskLibrary {
             if (hasOcr && (h.ocrMatch || h.ocrPreview || h.preview == null && (h.doc == null || h.kind == 5)))
                 return recognized(f, term);
             if (h.preview != null) return excerpt(h.source, h.preview, term, null);
+            if (FormatSupport.supported(f)) {
+                String text = FormatSupport.extract(f);
+                if (text != null && !text.trim().isEmpty())
+                    return excerpt(h.ext + " 正文", text, mode == Config.ADVANCED ? "" : term, null);
+            }
             if (h.doc == null || h.kind == 5)
                 return excerpt("文件名", h.name + "\n\n此格式仅显示名称和位置。", term, null);
             long limit = h.kind == 2 ? cfg.preview * 1024L : 51200L;
@@ -56,8 +61,9 @@ final class PreviewText extends DeskLibrary {
     static PreviewText excerpt(String source, String original, String term, List<?> engine) {
         List<int[]> marks = new ArrayList<>();
         int off = 0;
+        FragmentSearch.Needle needle = term.isEmpty() ? null : PreviewMatch.needle(term);
         while (!term.isEmpty() && marks.size() < MARKS) {
-            int[] range = FragmentSearch.find(original, term, off);
+            int[] range = needle.find(original, off);
             if (range == null || range[1] <= off) break;
             if (!marks.isEmpty() && range[0] - marks.get(0)[0] >= CHARS) break;
             marks.add(range);

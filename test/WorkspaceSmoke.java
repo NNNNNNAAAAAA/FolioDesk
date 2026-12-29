@@ -175,6 +175,15 @@ public final class WorkspaceSmoke {
             DeskUI.refresh();
             choose("4820.305", DeskStart.Config.AUTO);
         });
+        waitFor(() -> !DeskUI.busy && !DeskUI.querying && DeskUI.continuation == null
+                && DeskUI.hits.size() == count && !DeskUI.highlights.isEmpty(), "automatic continuation across roots");
+        require(DeskLibrary.cfg.autoContinue && !DeskUI.nextBatch.isVisible(), "automatic default");
+        require(DeskUI.hits.stream().map(hit -> hit.path).distinct().count() == count, "automatic continuation paths");
+        System.out.println("PASS: automatic continuation returned all " + count + " files across two folders");
+        SwingUtilities.invokeAndWait(() -> {
+            DeskLibrary.cfg.autoContinue = false;
+            choose("4820.305", DeskStart.Config.AUTO);
+        });
         waitFor(() -> !DeskUI.busy && !DeskUI.querying && DeskUI.continuation != null
                 && DeskUI.nextBatch.isVisible() && !DeskUI.highlights.isEmpty(), "first batch");
         require(DeskUI.hits.size() <= 192 && DeskUI.hits.size() > 0, "bounded first batch");

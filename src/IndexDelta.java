@@ -32,6 +32,7 @@ final class IndexDelta extends DeskLibrary {
         final Object folder, old;
         final BasicFileAttributes stamp;
         Object staged;
+        IndexReuse.Stamp before;
 
         Edit(File file, Object folder, Object old, BasicFileAttributes stamp) {
             this.file = file;
@@ -176,7 +177,13 @@ final class IndexDelta extends DeskLibrary {
                 return false;
             }
             if (!cfg.accepts(file.getPath())) return expectedFailure == null && old == null;
-            edits.add(new Edit(file, folder, old, a));
+            Edit edit = new Edit(file, folder, old, a);
+            if (expectedFailure == null && a != null && !FormatSupport.supported(file)
+                    && (old == null || !(Boolean)call(old, "hasErrors"))) {
+                edit.before = IndexReuse.read(file, a);
+                if (edit.current() && IndexReuse.known(file, edit.before, old)) return true;
+            }
+            edits.add(edit);
             return true;
         }
 
@@ -282,6 +289,11 @@ final class IndexDelta extends DeskLibrary {
                 publish(item, tree, edits);
                 Files.delete(marker(item));
             }
+            List<File> changed = new ArrayList<>();
+            for (Edit edit : edits) changed.add(edit.file);
+            FormatSupport.refresh(item, changed);
+            for (Edit edit : edits)
+                IndexReuse.remember(edit.file, edit.before, edit.stamp, edit.staged);
             return true;
         }
     }

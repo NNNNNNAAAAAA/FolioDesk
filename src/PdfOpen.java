@@ -41,7 +41,7 @@ final class PdfOpen {
         if (text == null || text.isEmpty() || term.isEmpty() || (pages > 1 && text.indexOf('\f') < 0)) return 0;
         String[] parts = text.split("\f", -1);
         for (int i = 0; i < Math.min(pages, parts.length); i++)
-            if (FragmentSearch.contains(parts[i], term)) return i + 1;
+            if (PreviewMatch.contains(parts[i], term)) return i + 1;
         return 0;
     }
 
@@ -53,7 +53,7 @@ final class PdfOpen {
         String classes = DeskStart.classes().getCanonicalPath();
         StringJoiner paths = new StringJoiner(File.pathSeparator);
         paths.add(classes);
-        for (String name : new String[]{"pdfbox-2.0.35.jar", "fontbox-2.0.35.jar",
+        for (String name : new String[]{"jna-3.2.7.jar", "pdfbox-2.0.35.jar", "fontbox-2.0.35.jar",
                 "commons-logging-1.3.5.jar", "lucene-core-6.6.3.jar",
                 "bcprov-jdk15on-160.jar", "bcpkix-jdk15on-160.jar"}) {
             File jar = new File(lib, name);
@@ -71,6 +71,7 @@ final class PdfOpen {
         try {
             String java = new File(System.getProperty("java.home"), "bin/java.exe").getCanonicalPath();
             p = new ProcessBuilder(java, "-Xmx192m", "-Djava.awt.headless=true", "-XX:TieredStopAtLevel=1",
+                "-Ddesk.preview.han=" + PreviewMatch.han(), "-Ddesk.preview.ids=" + PreviewMatch.ids(),
                 "-XX:+ExitOnOutOfMemoryError", "-cp", pageClasspath(), "PdfOpen")
                 .redirectErrorStream(true).start();
             try (DataOutputStream input = new DataOutputStream(p.getOutputStream())) {
@@ -117,7 +118,7 @@ final class PdfOpen {
             PDFTextStripper pages = new PDFTextStripper() {
                 @Override protected void endPage(PDPage page) throws IOException {
                     super.endPage(page);
-                    if (FragmentSearch.contains(buffer.toString(), term)) throw new Found(getCurrentPageNo());
+                    if (PreviewMatch.contains(buffer.toString(), term)) throw new Found(getCurrentPageNo());
                     buffer.getBuffer().setLength(0);
                 }
             };

@@ -17,6 +17,7 @@ final class RichOffice extends EngineBridge implements Closeable {
     final Map<String, String> rel = new HashMap<>();
 
     static VisualPage render(File file, String type, int wanted, String term) throws Exception {
+        if (type.equals("PPTX")) return RichSlides.render(file, wanted, term);
         if (type.equals("XLSX") || type.equals("XLS")) return RichWorkbook.render(file, type, wanted, term);
         return RichDocument.render(file, type, wanted, term);
     }

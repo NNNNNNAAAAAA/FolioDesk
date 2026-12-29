@@ -18,12 +18,18 @@ final class OcrWorker implements Closeable {
     private final long started = System.nanoTime();
     private final String language;
     private final OcrSession.Report report;
+    private final OcrSession.Check gate;
     private final Path scratch;
 
     private OcrWorker(String language, OcrSession.Report report) throws IOException {
+        this(language, report, null);
+    }
+
+    private OcrWorker(String language, OcrSession.Report report, OcrSession.Check gate) throws IOException {
         if (!language.matches("[a-zA-Z0-9-]{2,40}")) throw new IOException("OCR 语言设置无效");
         this.language = language;
         this.report = report;
+        this.gate = gate;
         scratch = Files.createTempDirectory(DeskLibrary.temp.toPath(), "foliodesk-ocr-");
     }
 
@@ -41,6 +47,29 @@ final class OcrWorker implements Closeable {
             String text = worker.image(source);
             if (text.length() > MAX_TEXT) throw new IOException("识别文字超过单文件保护值，已保留原结果");
             return text;
+        }
+    }
+
+    static final class IdlePage {
+        final String text; // null only when an older cache already covered the last physical page
+        final int total;
+        IdlePage(String text, int total) { this.text = text; this.total = total; }
+    }
+
+    static IdlePage idle(File source, OcrPages pages, String language, OcrSession.Check gate) throws Exception {
+        gate.run();
+        if (pages.numbers.length != 1) throw new IOException("后台一次仅识别一页。");
+        try (OcrWorker worker = new OcrWorker(language, null, gate)) {
+            if (!OcrPages.pdf(source)) return new IdlePage(worker.image(source), 0);
+            String result = worker.pdf(source, pages);
+            int total;
+            try (DataInputStream input = new DataInputStream(
+                    Files.newInputStream(worker.scratch.resolve(OcrPage.PAGE_COUNT), LinkOption.NOFOLLOW_LINKS))) {
+                total = input.readInt();
+                if (total < 1 || (result == null) != (pages.numbers[0] > total) || input.read() != -1)
+                    throw new IOException("无法核对 PDF 页数。");
+            }
+            return new IdlePage(result, total);
         }
     }
 
@@ -67,6 +96,7 @@ final class OcrWorker implements Closeable {
     }
 
     private void checkDeadline(long phase) throws IOException {
+        if (gate != null) gate.run();
         DeskLibrary.check();
         long now = System.nanoTime();
         if (now - started >= FILE_TIME || now - phase >= PAGE_TIME) throw new IOException("OCR 超时，已停止当前文件");
@@ -91,7 +121,7 @@ final class OcrWorker implements Closeable {
         if (Files.exists(catalog, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(catalog, LinkOption.NOFOLLOW_LINKS))
             fonts = scratch;
         ProcessBuilder command = new ProcessBuilder(java, "-Xmx192m", "-Djava.awt.headless=true", "-XX:TieredStopAtLevel=1",
-                "-Djava.io.tmpdir=" + scratch, "-Dpdfbox.fontcache=" + fonts,
+                "-Djava.io.tmpdir=" + scratch, "-Dpdfbox.fontcache=" + fonts, "-Dfoliodesk.pageCount=" + (gate != null),
                 "-cp", cp, "OcrPage");
         Path ready = scratch.resolve(OcrPage.READY);
         byte[] discard = new byte[8192];
@@ -127,7 +157,9 @@ final class OcrWorker implements Closeable {
             }
             checkDeadline(phase);
             switch (renderer.exitValue()) {
-                case OcrPage.PAGE_MISSING: throw new IOException("选择的页码超出此 PDF 的总页数，请检查页码。");
+                case OcrPage.PAGE_MISSING:
+                    if (gate != null) return null;
+                    throw new IOException("选择的页码超出此 PDF 的总页数，请检查页码。");
                 case OcrPage.LOCKED: throw new IOException("此 PDF 已加密或限制文本提取");
                 case OcrPage.NO_MEMORY: throw new IOException("此 PDF 渲染超出内存保护值");
                 case 0:

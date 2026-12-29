@@ -90,10 +90,14 @@ public final class Acceptance {
     }
 
     private static Set<String> collect(String term, String mode) throws Exception {
-        if (!"smart".equals(mode)) return search(term, "fragment".equals(mode));
+        boolean expanded = "variants".equals(mode);
+        if (!expanded && !"smart".equals(mode)) return search(term, "fragment".equals(mode));
         Set<String> names = new TreeSet<>();
         DeskSearch.Options options = new DeskSearch.Options();
         options.smart = true;
+        options.hanVariants = expanded && DeskLibrary.cfg.hanVariants;
+        options.idVariants = expanded && DeskLibrary.cfg.idVariants;
+        options.autoContinue = DeskLibrary.cfg.autoContinue;
         do {
             DeskSearch task = new DeskSearch(() -> false);
             task.run(term, DeskStart.Config.PHRASE, emptySet(), Collections.emptyList(), null, null, options);
@@ -121,18 +125,24 @@ public final class Acceptance {
         for (int i = 0; i < TESTS.length; i++) {
             Test test = TESTS[i];
             Set<String> actual = first.get(i);
-            Set<String> missed = new TreeSet<>(test.expected);
+            // The literal oracle intentionally distinguishes the two scripts.
+            // With cross-script matching on, both spellings must find exactly
+            // the two manually labelled groups. Keep the literal test as well.
+            Set<String> oracle = test.expected;
+            if ("variants".equals(mode) && ("風險管理".equals(test.term) || "风险管理".equals(test.term)))
+                oracle = new Test(test.term, 14, 15).expected;
+            Set<String> missed = new TreeSet<>(oracle);
             missed.removeAll(actual);
             Set<String> unexpected = new TreeSet<>(actual);
-            unexpected.removeAll(test.expected);
-            expected += test.expected.size();
+            unexpected.removeAll(oracle);
+            expected += oracle.size();
             missing += missed.size();
             extra += unexpected.size();
-            if (test.expected.equals(actual)) correct++;
+            if (oracle.equals(actual)) correct++;
             double[] perTerm = new double[repeats];
             for (int rep = 0; rep < repeats; rep++) perTerm[rep] = times[rep * TESTS.length + i];
             report.printf(Locale.ROOT, "%s\t%s\t%s\t%d\t%d\t%d\t%d\t%.3f\t%.3f\t%s\t%s%n",
-                    analyzer, mode, test.term, test.expected.size(), actual.size(), missed.size(), unexpected.size(),
+                    analyzer, mode, test.term, oracle.size(), actual.size(), missed.size(), unexpected.size(),
                     percentile(perTerm, .5), percentile(perTerm, .95), String.join(",", missed), String.join(",", unexpected));
         }
         report.flush();
@@ -140,6 +150,7 @@ public final class Acceptance {
                 analyzer, mode, correct, TESTS.length, expected, missing, extra, times.length,
                 percentile(times, .5), percentile(times, .95));
         if ("smart".equals(mode)) require(missing == 0 && extra == 0, "Smart match differs from the literal corpus");
+        if ("variants".equals(mode)) require(missing == 0 && extra == 0, "Cross-script oracle mismatch");
         return correct;
     }
 
@@ -234,6 +245,7 @@ public final class Acceptance {
             int phrases = benchmark("phrase", repeats, report);
             int fragments = benchmark("fragment", repeats, report);
             benchmark("smart", repeats, report);
+            benchmark("variants", repeats, report);
             require(!report.checkError(), "Query report could not be written");
             double incremental = verifyChanges();
             monitor.run();
