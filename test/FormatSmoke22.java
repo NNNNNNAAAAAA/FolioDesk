@@ -232,6 +232,8 @@ public final class FormatSmoke22 {
         query("传统编码内容", "encoded.zip");
         String text = FormatSupport.extract(root.resolve("bundle.zip").toFile());
         require(text.contains("【documents/报价.txt】") && !text.contains("hiddensecret"), "preview scope");
+        require("【Office/order.docx】".equals(FormatSupport.memberHeading(text, text.indexOf("nestedcontract"))),
+                "ZIP member location");
         search("8014.XYZ", DeskStart.Config.FRAGMENT, "bundle.zip");
         search("archivepayload", DeskStart.Config.PHRASE, "bundle.zip");
         DeskLibrary.cfg.exclude = "private,kept";

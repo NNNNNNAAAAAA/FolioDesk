@@ -184,6 +184,12 @@ final class OcrText {
         return index >= 0 && index < pages.length ? pages[index] : 0;
     }
 
+    boolean contains(int number) {
+        // A legacy page with unknown position is stored last as zero.
+        int end = pages.length - (pages[pages.length - 1] == 0 ? 1 : 0);
+        return Arrays.binarySearch(pages, 0, end, number) >= 0;
+    }
+
     private static boolean hasPrefix(int[] pages, int n) {
         if (pages.length < n) return false;
         for (int i = 0; i < n; i++) if (pages[i] != i + 1) return false;

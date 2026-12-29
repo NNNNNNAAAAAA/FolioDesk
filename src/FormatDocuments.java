@@ -14,8 +14,8 @@ final class FormatDocuments {
     static final int MAX_SOURCE = 16 << 20;
     static final int MAX_MEMBER = 8 << 20;
     static final int MAX_CHARS = 1 << 20;
-    private static final int MAX_EXPANDED = 32 << 20;
-    private static final int MAX_ENTRIES = 1024;
+    static final int MAX_EXPANDED = 32 << 20;
+    static final int MAX_ENTRIES = 1024;
     private static final int MAX_DOCS = 64;
     private static final Charset CHINESE = Charset.forName("GB18030");
     private static final Set<String> INNER = new HashSet<>(Arrays.asList(
@@ -54,7 +54,7 @@ final class FormatDocuments {
         if (System.nanoTime() - deadline >= 0) throw new Retry();
     }
 
-    private String embedded(String kind, byte[] input) throws IOException {
+    private void prepareReader(String kind) throws IOException {
         check();
         // Font discovery and the first POI load can be slow on a busy machine.
         // Grant at most one extension per outer file, only for a cold parser.
@@ -62,6 +62,10 @@ final class FormatDocuments {
             startupAllowance = true;
             deadline += 18_000_000_000L;
         }
+    }
+
+    private String embedded(String kind, byte[] input) throws IOException {
+        prepareReader(kind);
         return binary.text(kind, input, this::check);
     }
 
@@ -75,28 +79,50 @@ final class FormatDocuments {
     }
 
     String text(File source, byte[] bytes, DeskStart.Config settings) throws IOException {
+        return text(source, bytes, settings, null);
+    }
+
+    String text(File source, byte[] bytes, DeskStart.Config settings, StringBuilder names) throws IOException {
         if (bytes.length == 0 || bytes.length > MAX_SOURCE) throw new Limit();
         String type = FormatSupport.extension(source.getName());
-        if (type.equals("zip")) {
+        if (FormatSupport.isArchive(type)) {
             if (!settings.archives) throw new IOException("压缩包检索未开启");
-            unpack(bytes, (name, data) -> {
+            Entry readMember = (name, data) -> {
                 String ext = FormatSupport.extension(name);
                 if (!INNER.contains(ext) || settings.blocked(source.getPath() + "/" + name)) return;
                 if (++docs > MAX_DOCS) throw new Limit();
                 int start = output.length();
                 line();
+                if (start > 0) append("\f\n");
                 append("【" + name + "】\n");
                 int heading = output.length();
                 try {
                     document(ext, data);
                     if (output.length() == heading) output.setLength(start);
+                    else {
+                        // Reserve the page break for genuine member boundaries.
+                        // A heading-like line in a document cannot impersonate
+                        // another member when a preview starts deep in the text.
+                        for (int i = heading; i < output.length(); i++)
+                            if (output.charAt(i) == '\f') output.setCharAt(i, '\n');
+                        // Lucene can keep a dotted filename as a single token.
+                        // Index the successful member's stem separately, while
+                        // preserving the exact relative path in the preview.
+                        int first = name.lastIndexOf('/') + 1, dot = name.lastIndexOf('.');
+                        if (names != null && first < dot) names.append(name, first, dot).append(' ');
+                    }
                 } catch (Limit | Retry | InterruptedIOException stop) {
                     throw stop;
                 } catch (IOException | IllegalArgumentException unsupported) {
                     // One damaged or unsupported member cannot hide its siblings.
                     output.setLength(start);
                 }
-            });
+            };
+            if (type.equals("zip")) unpack(bytes, readMember);
+            else {
+                prepareReader(type);
+                FormatArchive.read(type, bytes, binary, this, readMember);
+            }
         } else {
             document(type, bytes);
         }
@@ -189,7 +215,14 @@ final class FormatDocuments {
         return s.startsWith("\ufeff") ? s.substring(1) : s;
     }
 
-    private interface Entry { void read(String path, byte[] data) throws IOException; }
+    interface Entry { void read(String path, byte[] data) throws IOException; }
+
+    void reserveMember(long size) throws IOException {
+        check();
+        if (++entries > MAX_ENTRIES || size < 0 || size > MAX_MEMBER || size > MAX_EXPANDED - expanded)
+            throw new Limit();
+        expanded += (int)size;
+    }
 
     private static int u16(byte[] data, int offset) {
         return (data[offset] & 255) | ((data[offset + 1] & 255) << 8);
@@ -199,7 +232,7 @@ final class FormatDocuments {
         return u16(data, offset) | ((long)u16(data, offset + 2) << 16);
     }
 
-    private static String safePath(String raw) throws IOException {
+    static String safePath(String raw) throws IOException {
         String path = raw.replace('\\', '/');
         if (path.length() == 0 || path.length() > 512 || path.startsWith("/") || path.contains(":")
                 || path.contains("//") || path.chars().anyMatch(x -> x < 32 || x == 127)) throw bad();
@@ -208,7 +241,12 @@ final class FormatDocuments {
         return path;
     }
 
-    private static IOException bad() { return new IOException("文档包目录异常或已加密"); }
+    static boolean memberName(String name) {
+        try { return safePath(name).equals(name) && INNER.contains(FormatSupport.extension(name)); }
+        catch (IOException badPath) { return false; }
+    }
+
+    static IOException bad() { return new IOException("文档包目录异常或已加密"); }
 
     /**
      * Validate the central directory before reading local records. This also

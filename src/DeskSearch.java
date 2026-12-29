@@ -11,7 +11,7 @@ final class DeskSearch extends DeskLibrary {
 
     interface Filter { boolean accept(File file, long modified, long bytes); }
     static final class Options {
-        boolean caseSensitive, wholeWords, smart, autoContinue, hanVariants, idVariants;
+        boolean caseSensitive, wholeWords, smart, autoContinue, hanVariants, idVariants, quickPanel;
         int resultLimit = LIMIT;
         Consumer<List<DeskUI.Hit>> quick;
         String exclude = "", filterKey = "";
@@ -139,7 +139,11 @@ final class DeskSearch extends DeskLibrary {
             boolean smart = effectiveMode == Config.PHRASE && options.smart && hitLimit == LIMIT
                     && term.length() <= FragmentSearch.MAX_LENGTH
                     && term.codePointCount(0, term.length()) >= 2 && term.codePoints().anyMatch(Character::isLetterOrDigit);
-            if (smart && (options.autoContinue || hits.size() <= SMART_HITS) && !truncated) {
+            // The floating panel may fill sparse results for a number in the middle
+            // of a token. Keep ordinary instant and shared queries index-only.
+            boolean quick = options.quickPanel && options.smart && effectiveMode == Config.PHRASE
+                    && hits.size() < 8 && SearchQuery.infix(term);
+            if ((quick || smart && (options.autoContinue || hits.size() <= SMART_HITS)) && !truncated) {
                 supplemented = true;
                 if (options.cursor == null && options.quick != null) {
                     checkActive();
@@ -251,7 +255,8 @@ final class DeskSearch extends DeskLibrary {
         }
         if (supplemented) supplements = (prev == null ? 0 : prev.supplements) + hits.size() - before;
         if (result.next != null) {
-            if (seen.size() >= hitLimit) note = "结果已达 " + hitLimit + " 份，请缩小检索范围";
+            if (options.quickPanel) note = "快速核验已到上限，可转入完整搜索";
+            else if (seen.size() >= hitLimit) note = "结果已达 " + hitLimit + " 份，请缩小检索范围";
             else if (totalChecked >= TOTAL_CHECKS) note = "已达累计核验上限 " + TOTAL_CHECKS + " 份，请缩小范围";
             else if (batches >= BATCHES) note = "已达 " + BATCHES + " 批，请缩小范围";
             else next = new Cursor(result.next, seen, request, totalChecked, totalSkipped, batches, supplements, report);
@@ -264,6 +269,8 @@ final class DeskSearch extends DeskLibrary {
     private void indexed(String term, Set<String> stale, List<String> names, Options options, File scope) throws Exception {
         Filter filter = options.filter;
         boolean phrase = effectiveMode == Config.PHRASE;
+        FragmentSearch.Needle literal = !phrase ? null : new FragmentSearch.Needle(term, false, false,
+            options.hanVariants, options.idVariants);
         for (String input : SearchVariants.spellings(term, phrase && options.hanVariants)) {
             checkActive();
             String q = phrase ? "\"" + input.replace("\\", "\\\\").replace("\"", "\\\"") + "\"" : input;
@@ -272,7 +279,14 @@ final class DeskSearch extends DeskLibrary {
                 if (hits.size() >= hitLimit) { truncated = true; break; }
                 if (scope != null && !new File("" + call(d, "getPathStr")).toPath().startsWith(scope.toPath())) continue;
                 DeskUI.Hit h = new DeskUI.Hit(d);
-                if ("ZIP".equals(h.ext) && !FormatSupport.current((String)call(d, "getParserName"))) continue;
+                if (FormatSupport.isArchive(h.ext) && !FormatSupport.current((String)call(d, "getParserName"))) {
+                    // Encrypted, skipped or historical records may still match the physical name.
+                    // Never treat their old member text, highlights or score as a current hit.
+                    if (!phrase || !cfg.archives || literal.find(h.name, 0) == null) continue;
+                    h.doc = null;
+                    h.indexScore = 0;
+                    h.source = "文件名";
+                }
                 if (!term.equals(input)) h.matchTerm = input;
                 if (!stale.contains(h.path)) add(h, filter);
                 else if (valid(h.path)) report.add(new File(h.path), SearchReport.CHANGED);
@@ -280,8 +294,6 @@ final class DeskSearch extends DeskLibrary {
             if (truncated) break;
         }
         if (effectiveMode == Config.ADVANCED || truncated) return;
-        FragmentSearch.Needle literal = new FragmentSearch.Needle(term, false, false,
-            options.hanVariants, options.idVariants);
         for (String row : names) {
             checkActive();
             int end = row.indexOf('\t');

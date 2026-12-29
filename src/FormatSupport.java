@@ -16,20 +16,43 @@ import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
 
 /**
- * Promote filename-only DocFetcher records in place. The physical path, UID,
- * native field types and file tree never change. Removing/renaming the source
- * is still handled by the normal indexer, with no shadow index to invalidate.
+ * Promote filename-only DocFetcher records in place. For RAR and 7z the
+ * native indexer cannot disable recursive solid-archive parsing, so these
+ * two physical types have separately tagged UIDs in the same Lucene index.
  */
 final class FormatSupport extends DeskLibrary {
     private static final String VERSION = "FolioFormat22";
     private static final String FILENAME = "FilenameParser";
     private static final String STAMP = "folio_format";
+    private static final String SOLID = "folio_solid";
     private static final Set<String> TYPES = new LinkedHashSet<>(Arrays.asList(
             "ofd", "wps", "wpt", "et", "ett", "dps", "dpt",
-            "xmind", "mm", "uot", "uos", "uop", "uof", "zip"));
+            "xmind", "mm", "uot", "uos", "uop", "uof", "zip", "rar", "7z"));
+
+    static boolean isArchive(String extension) {
+        return "zip".equalsIgnoreCase(extension) || solid(extension);
+    }
+
+    static boolean solid(String extension) {
+        return "rar".equalsIgnoreCase(extension) || "7z".equalsIgnoreCase(extension);
+    }
+
+    /** Use the full extracted text and the match's UTF-16 offset, before clipping. */
+    static String memberHeading(String text, int hit) {
+        if (text == null || hit < 0 || hit >= text.length()) return "";
+        int marker = text.lastIndexOf("\n\f\n【", hit - 3);
+        int start = marker < 0 ? 0 : marker + 3;
+        if (text.charAt(start) != '【') return "";
+        int end = text.indexOf('\n', start);
+        if (end < 0) end = text.length();
+        if (end - start < 3 || end - start > 514 || text.charAt(end - 1) != '】') return "";
+        String path = text.substring(start + 1, end - 1);
+        return FormatDocuments.memberName(path) ? text.substring(start, end) : "";
+    }
 
     static String archiveExclusion() {
-        // Keep TrueZIP expansion off. Each ZIP remains one physical document.
+        // DocFetcher 1.1.27 calls RarTree/SevenZipTree unconditionally for
+        // these two suffixes, even if TrueZIP's extension list is empty.
         return "(?i).*\\.(rar|7z|tar|tgz|gz|bz2|xz|tbz|tb2|tbz2|"
                 + (cfg != null && cfg.archives ? "" : "zip|") + "jar)";
     }
@@ -41,22 +64,22 @@ final class FormatSupport extends DeskLibrary {
 
     static boolean supported(File source) {
         String type = extension(source.getName());
-        return TYPES.contains(type) && (!"zip".equals(type) || cfg != null && cfg.archives);
+        return TYPES.contains(type) && (!isArchive(type) || cfg != null && cfg.archives);
     }
 
-    private static String zipVersion(Config settings) {
+    private static String archiveVersion(Config settings) {
         // Never expose previously indexed contents after an exclusion changes,
         // even between the settings save and the next completed directory pass.
         try {
             MessageDigest hash = MessageDigest.getInstance("SHA-256");
             byte[] fingerprint = hash.digest((settings.include + "\0" + settings.exclude).getBytes(StandardCharsets.UTF_8));
-            return VERSION + "Zip" + Base64.getUrlEncoder().withoutPadding().encodeToString(fingerprint);
+            return "FolioFormat25Archive" + Base64.getUrlEncoder().withoutPadding().encodeToString(fingerprint);
         } catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
     }
 
     static boolean current(String parser) {
         Config settings = cfg;
-        return settings != null && settings.archives && zipVersion(settings).equals(parser);
+        return settings != null && settings.archives && archiveVersion(settings).equals(parser);
     }
 
     /** Null denotes an unrelated/disabled format. Never fall back to reading an opaque binary as text. */
@@ -68,10 +91,11 @@ final class FormatSupport extends DeskLibrary {
     }
 
     static String extract(File source, FormatBinary binary, BooleanSupplier cancelled) throws IOException {
-        return supported(source) ? read(source, binary, cfg, cancelled) : null;
+        return supported(source) ? read(source, binary, cfg, cancelled, null) : null;
     }
 
-    private static String read(File source, FormatBinary binary, Config settings, BooleanSupplier cancelled) throws IOException {
+    private static String read(File source, FormatBinary binary, Config settings, BooleanSupplier cancelled,
+                               StringBuilder names) throws IOException {
         if (cancelled != null && cancelled.getAsBoolean()) throw new InterruptedIOException("已停止文档解析");
         if (settings == null || cfg != settings || !canRead(source)) throw new IOException("源文件不可用");
         Path path = source.toPath();
@@ -85,7 +109,7 @@ final class FormatSupport extends DeskLibrary {
         }
         FormatDocuments document = new FormatDocuments(binary,
                 () -> settings != cfg || cancelled != null && cancelled.getAsBoolean());
-        String result = document.text(source, bytes, settings);
+        String result = document.text(source, bytes, settings, names);
         BasicFileAttributes after = attributes(path);
         if (settings != cfg || !canRead(source) || before.size() != after.size() ||
                 !before.lastModifiedTime().equals(after.lastModifiedTime()) ||
@@ -106,20 +130,81 @@ final class FormatSupport extends DeskLibrary {
 
     /** Use the installed runtime's exact field schema, including the numeric size field. */
     private static Document replacement(Document old, String body, String version) throws Exception {
+        return record(old.get("uid"), old.get("filename"), old.get("type"), old.get("title"),
+                Long.parseLong(old.get("size")), old.get("last_modified"), body, version);
+    }
+
+    private static Document record(String uid, String name, String type, String title, long size,
+                                   String modified, String body, String version) throws Exception {
         Document doc = new Document();
-        add(doc, "UID", old.get("uid"));
-        add(doc, "FILENAME", old.get("filename"));
-        add(doc, "TYPE", old.get("type"));
+        add(doc, "UID", uid);
+        add(doc, "FILENAME", name);
+        add(doc, "TYPE", type);
         add(doc, "PARSER", body.isEmpty() ? FILENAME : version);
-        add(doc, "TITLE", old.get("title"));
-        add(doc, "SIZE", Long.parseLong(old.get("size")));
-        add(doc, "LAST_MODIFIED", old.get("last_modified"));
+        add(doc, "TITLE", title);
+        add(doc, "SIZE", size);
+        add(doc, "LAST_MODIFIED", modified);
         add(doc, "CONTENT", body);
-        add(doc, "CONTENT", old.get("filename") + " " + old.get("title"));
+        add(doc, "CONTENT", name + " " + title);
         // Unreadable/unsupported formats remain explicitly filename-only. Do not
         // inflate them on every pass; a native update replaces the stamp.
         doc.add(new StoredField(STAMP, version));
         return doc;
+    }
+
+    private static String uid(File file) { return "file://" + file.getPath().replace('\\', '/'); }
+
+    static boolean solidRecord(Document doc, File root) {
+        String id = doc.get("uid"), name = doc.get("filename"), type = doc.get("type");
+        String version = doc.get(STAMP);
+        if (!"1".equals(doc.get(SOLID)) || !solid(type) || id == null || !id.startsWith("file://")
+                || version == null || !version.startsWith("FolioFormat25Archive")
+                || !(version.equals(doc.get("parser")) || FILENAME.equals(doc.get("parser")))) return false;
+        try {
+            File source = new File(id.substring(7));
+            Path path = source.toPath();
+            return path.isAbsolute() && path.equals(path.normalize()) && !source.equals(root)
+                    && path.startsWith(root.toPath()) && id.equals(uid(source))
+                    && source.getName().equals(name) && type.equals(extension(name));
+        } catch (InvalidPathException invalid) { return false; }
+    }
+
+    private interface StoredArchive { void accept(Document doc, File file) throws Exception; }
+
+    private static void stored(DirectoryReader reader, File root, BooleanSupplier cancel,
+                               StoredArchive consumer) throws Exception {
+        Bits present = MultiFields.getLiveDocs(reader);
+        for (String type : Arrays.asList("rar", "7z")) {
+            PostingsEnum ids = MultiFields.getTermDocsEnum(reader, "type", new BytesRef(type), PostingsEnum.NONE);
+            if (ids == null) continue;
+            for (int id = ids.nextDoc(); id != DocIdSetIterator.NO_MORE_DOCS; id = ids.nextDoc()) {
+                if (cancel.getAsBoolean()) throw new InterruptedIOException("已停止读取压缩包目录");
+                if (present != null && !present.get(id)) continue;
+                Document doc = reader.document(id);
+                if (solidRecord(doc, root)) consumer.accept(doc, new File(doc.get("uid").substring(7)));
+            }
+        }
+    }
+
+    static void archiveIds(DirectoryReader reader, File root, Collection<String> ids,
+                           BooleanSupplier cancel) throws Exception {
+        stored(reader, root, cancel, (doc, file) -> ids.add(doc.get("uid")));
+    }
+
+    static void archivePaths(Object item, Collection<String> paths, BooleanSupplier cancel) throws Exception {
+        Config settings = cfg;
+        if (settings == null || !settings.archives) return;
+        File root = (File)call(item, "getCanonicalRootFile");
+        if (!settings.dirs.contains(root)) return;
+        String version = archiveVersion(settings);
+        try (Directory live = (Directory)call(item, "getLuceneDir");
+             DirectoryReader reader = DirectoryReader.open(live)) {
+            stored(reader, root, cancel, (doc, file) -> {
+                if (settings == cfg && (version.equals(doc.get(STAMP)) || (version + "Retry").equals(doc.get(STAMP)))
+                        && valid(file.getPath()))
+                    paths.add(file.getPath());
+            });
+        }
     }
 
     private static final class Pass implements AutoCloseable {
@@ -129,7 +214,7 @@ final class FormatSupport extends DeskLibrary {
         final Bits present;
         final Config settings = cfg;
         final FormatBinary binary = new FormatBinary();
-        final String zip = zipVersion(settings);
+        final String archive = archiveVersion(settings);
         final File root;
         IndexWriter writer;
         int updated;
@@ -155,7 +240,8 @@ final class FormatSupport extends DeskLibrary {
                 if (!reader.isCurrent()) throw new IOException("索引已变化，请重新更新");
             }
             if (settings != cfg) throw new IOException("目录规则已变化，请重新更新");
-            writer.updateDocument(key, doc);
+            if (doc == null) writer.deleteDocuments(key);
+            else writer.updateDocument(key, doc);
             if (++updated % 128 == 0 || chars >= 4 * MB) {
                 guard();
                 check();
@@ -175,8 +261,8 @@ final class FormatSupport extends DeskLibrary {
                 Document old = reader.document(id);
                 String type = old.get("type"), uid = old.get("uid");
                 if (!TYPES.contains(type) || uid == null || !uid.startsWith("file://")) continue;
-                String version = type.equals("zip") ? zip : VERSION;
-                if (version.equals(old.get(STAMP)) || type.equals("zip") && !settings.archives) continue;
+                String version = isArchive(type) ? archive : VERSION;
+                if (version.equals(old.get(STAMP)) || isArchive(type) && !settings.archives) continue;
                 String previous = old.get("parser");
                 if (!FILENAME.equals(previous) && (previous == null || !previous.startsWith("FolioFormat"))) continue;
                 File file = new File(uid.substring(7));
@@ -191,8 +277,9 @@ final class FormatSupport extends DeskLibrary {
                 IndexThrottle.poll();
                 check();
                 String body;
+                StringBuilder names = new StringBuilder();
                 try {
-                    body = read(file, binary, settings, () -> stop);
+                    body = read(file, binary, settings, () -> stop, names);
                 } catch (InterruptedIOException cancelled) {
                     throw cancelled;
                 } catch (FormatDocuments.Retry | FileSystemException | FileNotFoundException temporarilyUnavailable) {
@@ -206,8 +293,117 @@ final class FormatSupport extends DeskLibrary {
                 check();
                 if (length != file.length() || modified != file.lastModified()) continue;
                 chars += body.length();
-                write(key, replacement(old, body, version));
+                Document replacement = replacement(old, body, version);
+                if (!body.isEmpty() && names.length() != 0) add(replacement, "CONTENT", names.toString());
+                write(key, replacement);
             }
+        }
+
+        private boolean eligible(File file) {
+            Path path = file.toPath();
+            if (!settings.archives || !solid(extension(file.getName())) || !valid(file.getPath())
+                    || !path.startsWith(root.toPath())) return false;
+            Path relative = root.toPath().relativize(path);
+            if (relative.getNameCount() > 128) return false;
+            for (Path part : relative) {
+                String name = part.toString();
+                if (".git".equalsIgnoreCase(name) || ".svn".equalsIgnoreCase(name)) return false;
+            }
+            try {
+                attributes(path);
+                return path.toRealPath().toString().equals(path.toString());
+            } catch (IOException unavailable) { return false; }
+        }
+
+        /** A solid archive is one tagged Lucene record, never a native archive folder. */
+        boolean sync(File file, boolean force) throws Exception {
+            check();
+            Term key = new Term("uid", uid(file));
+            TopDocs matches = lookup.search(new TermQuery(key), 2);
+            Document old = matches.totalHits == 0 ? null : reader.document(matches.scoreDocs[0].doc);
+            if (matches.totalHits > 1 || old != null && !solidRecord(old, root))
+                throw new IOException("压缩包索引标识冲突，请检查并修复索引");
+            if (!eligible(file)) {
+                if (old != null) write(key, null);
+                return false;
+            }
+            BasicFileAttributes before = attributes(file.toPath());
+            long length = before.size();
+            String modified = Long.toString(before.lastModifiedTime().toMillis());
+            if (!force && old != null && archive.equals(old.get(STAMP)) && modified.equals(old.get("last_modified"))
+                    && Long.toString(length).equals(old.get("size"))) return true;
+            stage = "正在读取压缩包  ·  " + (updated + 1);
+            IndexThrottle.poll();
+            String body, version = archive;
+            StringBuilder names = new StringBuilder();
+            try {
+                body = read(file, binary, settings, () -> stop, names);
+            } catch (InterruptedIOException cancelled) {
+                throw cancelled;
+            } catch (FormatDocuments.Retry | FileSystemException | FileNotFoundException retry) {
+                body = "";
+                version += "Retry";
+            } catch (IOException | IllegalArgumentException unsupported) {
+                body = "";
+            }
+            check();
+            BasicFileAttributes after = attributes(file.toPath());
+            if (after.size() != length || !before.lastModifiedTime().equals(after.lastModifiedTime())
+                    || !Objects.equals(before.fileKey(), after.fileKey()) || !eligible(file))
+                throw new IOException("读取时压缩包已变化，请重新更新");
+            String name = file.getName();
+            int dot = name.lastIndexOf('.');
+            String title = dot > 0 ? name.substring(0, dot) : name;
+            Document doc = record(key.text(), name, extension(name), title, length, modified, body, version);
+            if (!body.isEmpty() && names.length() != 0) add(doc, "CONTENT", names.toString());
+            doc.add(new StoredField(SOLID, "1"));
+            chars += body.length();
+            write(key, doc);
+            return true;
+        }
+
+        void reconcile() throws Exception {
+            stored(reader, root, () -> stop, (doc, file) -> {
+                if (!eligible(file)) write(new Term("uid", doc.get("uid")), null);
+            });
+            if (!settings.archives || settings.allow != null && !settings.allow.matcher("a.rar").matches()
+                    && !settings.allow.matcher("a.7z").matches()) return;
+            stage = "正在检查压缩包";
+            Files.walkFileTree(root.toPath(), Collections.emptySet(), 128, new SimpleFileVisitor<Path>() {
+                int visited;
+                private void poll() throws IOException {
+                    if (++visited > 2_000_000) throw new IOException("压缩包目录检查超过 200 万项，请缩小检索范围");
+                    if ((visited & 127) == 0) IndexThrottle.poll();
+                    check();
+                }
+
+                @Override public FileVisitResult preVisitDirectory(Path path, BasicFileAttributes a) throws IOException {
+                    poll();
+                    String name = path.getFileName() == null ? "" : path.getFileName().toString();
+                    if (a.isOther() || a.isSymbolicLink() || settings.blocked(path.toString())
+                            || ".git".equalsIgnoreCase(name) || ".svn".equalsIgnoreCase(name)
+                            || !path.toRealPath().equals(path))
+                        return FileVisitResult.SKIP_SUBTREE;
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override public FileVisitResult visitFile(Path path, BasicFileAttributes a) throws IOException {
+                    poll();
+                    if (a.isRegularFile() && !a.isOther() && !a.isSymbolicLink()
+                            && solid(extension(path.getFileName().toString())) && settings.accepts(path.toString())) {
+                        try { sync(path.toFile(), false); }
+                        catch (IOException problem) { throw problem; }
+                        catch (Exception problem) { throw new IOException("无法更新压缩包索引", problem); }
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override public FileVisitResult visitFileFailed(Path path, IOException error) throws IOException {
+                    poll();
+                    if (path.equals(root.toPath())) throw error;
+                    return FileVisitResult.CONTINUE;
+                }
+            });
         }
 
         void finish() throws IOException {
@@ -224,26 +420,32 @@ final class FormatSupport extends DeskLibrary {
         }
     }
 
-    /** Full updates visit only the extensions' postings. Deltas look up exact changed UIDs. */
-    static void refresh(Object item, Collection<File> changes) throws Exception {
-        if (changes != null && changes.stream().noneMatch(FormatSupport::supported)) return;
+    /** Return the physical solid archives present after an exact-UID delta. */
+    static Set<File> refresh(Object item, Collection<File> changes) throws Exception {
+        Set<File> indexed = new LinkedHashSet<>();
+        if (changes != null && changes.stream().noneMatch(f -> supported(f) || solid(extension(f.getName())))) return indexed;
         check();
         File root = (File)call(item, "getCanonicalRootFile");
-        if (!cfg.dirs.contains(root)) return;
+        if (!cfg.dirs.contains(root)) return indexed;
         String oldStage = stage;
         try (Directory live = (Directory)call(item, "getLuceneDir");
              DirectoryReader reader = DirectoryReader.open(live);
              Pass pass = new Pass(root, live, reader)) {
             if (changes == null) {
                 for (String type : TYPES) {
-                    if (type.equals("zip") && !cfg.archives) continue;
+                    if (solid(type) || isArchive(type) && !cfg.archives) continue;
                     pass.collect("type", type);
                 }
+                pass.reconcile();
             } else {
-                for (File file : new LinkedHashSet<>(changes)) if (supported(file))
-                    pass.collect("uid", "file://" + file.getPath().replace('\\', '/'));
+                for (File file : new LinkedHashSet<>(changes)) {
+                    if (solid(extension(file.getName()))) {
+                        if (pass.sync(file, true)) indexed.add(file);
+                    } else if (supported(file)) pass.collect("uid", uid(file));
+                }
             }
             pass.finish();
         } finally { stage = oldStage; }
+        return indexed;
     }
 }

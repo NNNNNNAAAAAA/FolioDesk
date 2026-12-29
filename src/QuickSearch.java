@@ -192,7 +192,8 @@ final class QuickSearch extends DeskUI {
                 DeskSearch query = new DeskSearch(() -> sequence != id);
                 DeskSearch.Options o = new DeskSearch.Options();
                 o.resultLimit = 12;
-                o.smart = false;
+                o.quickPanel = true;
+                o.smart = cfg.smartSearch;
                 o.hanVariants = cfg.hanVariants;
                 o.idVariants = cfg.idVariants;
                 query.run(q, Config.PHRASE, stale, names, n -> {}, null, o);
@@ -204,8 +205,10 @@ final class QuickSearch extends DeskUI {
                     if (sequence != id || !visible()) return;
                     list.setListData(best);
                     if (best.length > 0) list.setSelectedIndex(0);
-                    state.setText(best.length == 0 ? "暂无结果，可尝试完整搜索" :
-                            "精选 " + best.length + " 项   ·   " + query.ms + " ms");
+                    boolean partial = query.truncated || query.totalSkipped > 0;
+                    state.setText(best.length == 0 ? partial ? "仅查了部分候选，可用完整搜索" : "暂无结果，可尝试完整搜索" :
+                            "精选 " + best.length + " 项   ·   " + query.ms + " ms"
+                                    + (partial ? "   ·   部分结果" : ""));
                 });
             } catch (Exception ex) {
                 SwingUtilities.invokeLater(() -> {

@@ -102,7 +102,7 @@ final class OcrQueue {
             int target = DeskLibrary.cfg.ocrIdlePages;
             if (old != null && old.total > 0) target = Math.min(target, old.total);
             String limit = (old == null || old.total == 0 ? "最多 " : "") + target + " 页";
-            return "已识别 " + (old == null ? 0 : old.counted(target)) + " / " + limit;
+            return "已检查 " + (old == null ? 0 : old.counted(target)) + " / " + limit;
         }
 
         OcrPages request() throws IOException {

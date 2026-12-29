@@ -7,8 +7,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
-import javax.imageio.ImageIO;
-import javax.imageio.stream.MemoryCacheImageOutputStream;
 
 /** Preview OCR operates on the displayed raster only. No path, cache writes or temporary images. */
 final class ViewOcr {
@@ -133,42 +131,31 @@ final class ViewOcr {
         }
     }
 
-    private static VisualPage.Lines multilingual(PreviewPipe task, BufferedImage image) throws Exception {
-        boolean gray = PreviewPipe.compact();
-        int width = image.getWidth(), height = image.getHeight();
-        ProcessBuilder command = OcrSession.command("-Session", "-Boxes", "-InputBytes",
-                Integer.toString(bitmapLength(width, height, gray)));
-        Process process = task.start(command, 26);
-        try {
-            BufferedOutputStream pipe = new BufferedOutputStream(process.getOutputStream(), 32768);
-            bitmap(image, pipe, gray);
-            pipe.flush();
-            OcrSession session = new OcrSession(process, task::checkOcr);
-            return layout(session.recognize(task.conf.language), width, height);
-        } finally { task.finish(process); }
-    }
-
     static VisualPage.Lines scan(PreviewPipe task, BufferedImage image) throws Exception {
         VisualPage.dimensions(image.getWidth(), image.getHeight());
         return OcrWorker.serial(task::checkOcr, () -> scanNow(task, image));
     }
 
     private static VisualPage.Lines scanNow(PreviewPipe task, BufferedImage image) throws Exception {
-        if (OcrSession.multi(task.conf.language)) return multilingual(task, image);
-        ProcessBuilder command = OcrSession.command("-Language", task.conf.language, "-Boxes");
+        boolean multi = OcrSession.multi(task.conf.language);
+        int width = image.getWidth(), height = image.getHeight();
         boolean compact = PreviewPipe.compact();
-        if (compact) {
-            command.command().add("-InputBytes");
-            command.command().add(Integer.toString(bitmapLength(image.getWidth(), image.getHeight())));
+        ProcessBuilder command = OcrSession.command("-Prepare", "-Boxes", "-InputBytes",
+                Integer.toString(bitmapLength(width, height, compact)));
+        if (multi) command.command().add("-Session");
+        else {
+            command.command().add("-Language");
+            command.command().add(task.conf.language);
         }
         Process process = task.start(command, 26);
         try {
-            try (OutputStream pipe = new BufferedOutputStream(process.getOutputStream(), 32768)) {
-                if (compact) grayBitmap(image, pipe);
-                else try (MemoryCacheImageOutputStream memory = new MemoryCacheImageOutputStream(pipe)) {
-                    if (!ImageIO.write(image, "png", memory)) throw new IOException("图片转换不可用");
-                }
-            }
+            OutputStream pipe = new BufferedOutputStream(process.getOutputStream(), 32768);
+            bitmap(image, pipe, compact);
+            pipe.flush();
+            OcrSession session = new OcrSession(process, task::checkOcr);
+            session.prepare();
+            if (multi) return layout(session.recognize(task.conf.language), width, height);
+            pipe.close();
             VisualPage.Lines words;
             try (BufferedReader out = new BufferedReader(new InputStreamReader(
                     process.getInputStream(), StandardCharsets.UTF_8))) {

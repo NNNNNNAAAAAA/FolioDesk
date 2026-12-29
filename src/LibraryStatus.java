@@ -44,9 +44,9 @@ final class LibraryStatus {
         try {
             List<String> recent = new ArrayList<>();
             recent.add(String.format(Locale.ROOT,
-                "%s  %s  ·  %d 个目录  ·  %,d 条  ·  %.1f 秒\t文件名补查 %,d    警告 %,d    OCR 成功 %d / 失败 %d",
+                "%s  %s  ·  %d 个目录  ·  %,d 条  ·  %.1f 秒\t文件名补查 %,d    警告 %,d    OCR 已检查 %d 份 / 失败 %d 份",
                 DATE.format(LocalDateTime.now()), outcome, roots, files, elapsed / 1e9,
-                fallback, warnings, ocrCount, ocrFailed));
+                fallback, warnings, ocrCount + ocrFailed, ocrFailed));
             for (String line : history()) {
                 if (recent.size() == KEEP) break;
                 if (line.length() <= 300) recent.add(line);

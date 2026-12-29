@@ -69,7 +69,7 @@ final class OcrBackground extends DeskUI {
         if (stop) return "上次任务已停止。手动更新索引后继续。";
         if (pending.active == 0 && pending.jobs.size() >= OcrQueue.MAX)
             return "其他语言已占满队列。请切换原语言继续，或清空后重新更新索引。";
-        return "本次运行已保存 " + written + " 页，失败 " + failed + " 份。"
+        return "本次运行已检查 " + written + " 页，失败 " + failed + " 份。"
                 + (pending.active == 0 ? "更新索引后收集新任务。" : "关闭设置后，电脑空闲约 1 分钟继续。");
     }
 
@@ -158,7 +158,12 @@ final class OcrBackground extends DeskUI {
         status = "剩 " + pending.active + " 份" + (job.pdf ? " · 第 " + request.label + " 页" : " · 图片");
         redraw();
         try {
-            if (recognizeIdle(job.file, job.key(), request, gate, reader)) written++;
+            OcrText previous = job.record();
+            if (recognizeIdle(job.file, job.key(), request, gate, reader)) {
+                int before = previous == null ? 0 : previous.counted(cfg.ocrIdlePages);
+                OcrText saved = job.record();
+                written += job.pdf && saved != null ? Math.max(1, saved.counted(cfg.ocrIdlePages) - before) : 1;
+            }
         } catch (InterruptedIOException cancelled) {
             throw cancelled;
         } catch (OcrCapacity full) {

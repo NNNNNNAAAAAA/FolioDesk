@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: EPL-1.0
 import java.io.File;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.TreeSet;
 
@@ -27,6 +28,21 @@ final class OcrPages {
 
     static boolean pdf(File file) {
         return file.getName().toLowerCase(Locale.ROOT).endsWith(".pdf");
+    }
+
+    // Both queues operate on physical pages. Keep gaps in a manual selection
+    // and never re-read an already checked page, including a known blank.
+    static OcrPages missing(OcrText known, int first, int last) {
+        int[] work = new int[LIMIT];
+        int n = 0;
+        if (known != null && known.total > 0) last = Math.min(last, known.total);
+        for (int page = first; page <= last && n < LIMIT; page++)
+            if (known == null || !known.contains(page)) work[n++] = page;
+        return n == 0 ? null : new OcrPages(Arrays.copyOf(work, n), true);
+    }
+
+    OcrPages first(int count) {
+        return count == numbers.length ? this : new OcrPages(Arrays.copyOf(numbers, count), true);
     }
 
     static OcrPages parse(File file, String selection, int prefix) throws IOException {

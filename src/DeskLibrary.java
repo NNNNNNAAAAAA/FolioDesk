@@ -244,6 +244,8 @@ public class DeskLibrary extends DeskStart {
         call(x, "setZipExtensions", Collections.emptyList());
         List<Object> rules = new ArrayList<>((Collection<?>)call(cls(M + "index.IndexingConfig").getDeclaredConstructor().newInstance(), "getPatternActions"));
         rules.add(0, rule("(?i).*\\.xls", "DETECT_MIME", "FILENAME"));
+        // RAR and 7z stay excluded even when archive search is on. The
+        // bounded FormatSupport pass adds only the physical archive UID.
         rules.add(0, rule(FormatSupport.archiveExclusion(), "EXCLUDE", "FILENAME"));
         if (cfg.allow != null) rules.add(0, rule("(?iu)(?!" + cfg.allow.pattern() + "$).*", "EXCLUDE", "FILENAME"));
         if (cfg.deny != null) rules.add(0, rule("(?iu).*" + cfg.deny.pattern() + ".*", "EXCLUDE", "PATH"));
@@ -315,6 +317,7 @@ public class DeskLibrary extends DeskStart {
     }
 
     private static void update(IndexDelta delta, boolean repair, boolean targeted, boolean scheduled) throws Exception {
+        SearchCandidates.clear();
         appliedDelta = null;
         rootsDone = indexedFiles = 0;
         space = false;
@@ -387,6 +390,8 @@ public class DeskLibrary extends DeskStart {
             String s = method.invoke(item).toString();
             paths.add(s.startsWith("file://") ? s.substring(7).replace('/', '\\') : s);
         }
+        if (cfg.archives) for (Object ix : active.values())
+            FormatSupport.archivePaths(ix, paths, () -> stop);
         indexWarnings = warnings;
         return paths;
     }
@@ -665,6 +670,16 @@ public class DeskLibrary extends DeskStart {
         return runOcr(f, OcrPages.parse(f, "", cfg.pages), true);
     }
 
+    // Both queues can still add pages to an existing record, or replace a
+    // superseded version. Do not start a child if no new record could fit.
+    private static void requireOcrRoom(File f, String key) throws OcrCapacity {
+        if (ocrRecords.size() < OCR_ENTRIES || ocrRecords.containsKey(key)) return;
+        String prefix = cfg.language + "\t";
+        for (String saved : ocrRecords.keySet())
+            if (saved.startsWith(prefix) && saved.split("\t", 5)[4].equalsIgnoreCase(f.getPath())) return;
+        throw new OcrCapacity();
+    }
+
     /** A cache commit is the checkpoint. A later queue write can be replayed safely. */
     static boolean recognizeIdle(File f, String key, OcrPages request, OcrSession.Check gate,
                                  OcrBackground.Reader reader) throws Exception {
@@ -674,15 +689,7 @@ public class DeskLibrary extends DeskStart {
             throw new IOException("后台识别设置或文件已变更。");
         guard();
         check();
-        if (ocrRecords.size() >= OCR_ENTRIES && !ocrRecords.containsKey(key)) {
-            boolean replaces = false;
-            for (String saved : ocrRecords.keySet())
-                if (saved.startsWith(cfg.language + "\t") && saved.split("\t", 5)[4].equalsIgnoreCase(f.getPath())) {
-                    replaces = true;
-                    break;
-                }
-            if (!replaces) throw new OcrCapacity();
-        }
+        requireOcrRoom(f, key);
         OcrWorker.IdlePage page;
         try (SpaceMonitor monitor = new SpaceMonitor()) {
             page = reader.read(f, request, cfg.language, gate);
@@ -695,10 +702,10 @@ public class DeskLibrary extends DeskStart {
                 result = cachedOcr(key);
                 if (result == null || request.numbers[0] <= page.total)
                     throw new IOException("无法核对 PDF 页数。");
+                result = result.withTotal(key, page.total);
             } else {
-                result = OcrText.create(key, page.text, request);
+                result = page.record(key, request);
             }
-            if (OcrPages.pdf(f)) result = result.withTotal(key, page.total);
             storeOcr(key, result, gate);
         }
         OcrFailure.update(f, request, null);
@@ -728,11 +735,26 @@ public class DeskLibrary extends DeskStart {
         String answer;
         try (SpaceMonitor monitor = new SpaceMonitor()) {
             if (f.length() > 50 * MB) throw new IOException("超过 OCR 的 50 MB 保护值");
-            answer = queued ? reuseOcr(f) : null;
-            if (answer == null) answer = OcrWorker.recognize(f, request, cfg.language, report);
+            OcrText known = queued ? cachedOcr(key) : null;
+            if (known != null && (!OcrPages.pdf(f) || known.covers(cfg.pages))) return known.text;
+            if (queued) requireOcrRoom(f, key);
+            answer = queued && known == null ? reuseOcr(f) : null;
+            OcrText result;
+            if (queued && answer == null && OcrPages.pdf(f)) {
+                result = OcrWorker.fill(f, cfg.language, key, known, cfg.pages);
+                answer = result.text;
+            } else {
+                if (answer == null) answer = OcrWorker.recognize(f, request, cfg.language, report);
+                result = OcrText.create(key, answer, request);
+            }
             check();
             if (!key.equals(id(f)) || !canRead(f)) throw new IOException("文件正在变更");
-            storeOcr(key, OcrText.create(key, answer, request));
+            // Both automatic paths keep the user's earlier manual readings.
+            if (queued) storeOcr(key, result, DeskLibrary::check);
+            else storeOcr(key, result);
+        } catch (OcrCapacity full) {
+            // Cache pressure is not a permanent recognition failure.
+            throw full;
         } catch (Exception e) {
             if (!stop && key.equals(id(f))) OcrFailure.update(f, request, e);
             throw e;

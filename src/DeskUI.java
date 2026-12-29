@@ -901,8 +901,12 @@ public class DeskUI extends DeskLibrary {
         if (SharePanel.activeSession()) stats = "共享中    ·    " + stats;
         info.setText(busy ? stage + (IndexThrottle.isSlowed() ? "    ·    系统忙，已降速" : "") : stats);
         info.setToolTipText(" " + info.getText());
-        syncLabel.setText(busy ? "" : lastUpdate);
-        syncLabel.setToolTipText(" " + lastUpdate);
+        long now = System.currentTimeMillis();
+        String stamp = scheduleState == null ? lastUpdate : scheduleState.label(cfg, now, autoPaused);
+        syncLabel.setText(busy ? "" : stamp);
+        syncLabel.setForeground(!busy && scheduleState != null && (autoPaused || scheduleState.interrupted
+                || scheduleState.failures > 0 || scheduleState.due(cfg, now)) ? blue : hint);
+        syncLabel.setToolTipText(" " + scheduleDetail() + (lastUpdate.isEmpty() ? "" : "    ·    " + lastUpdate));
     }
 
     static void togglePreview() {
@@ -1269,7 +1273,7 @@ public class DeskUI extends DeskLibrary {
 
     static boolean allowed(Hit h) {
         return h != null && (h.ext.matches("PDF|DOCX?|XLSX?|PPTX?|CSV|RTF|TXT|WPS|WPT|ET|ETT|DPS|DPT|OFD|UO[FTSP]|XMIND|MM|ODT|ODS|ODP|PNG|JPE?G|BMP|GIF|TIF{1,2}|MP4|MP3")
-                || "ZIP".equals(h.ext) && cfg != null && cfg.archives);
+                || FormatSupport.isArchive(h.ext) && cfg != null && cfg.archives);
     }
 
     // The PDF text locator accepts a plain, case-insensitive substring only.
@@ -1433,7 +1437,13 @@ public class DeskUI extends DeskLibrary {
     static Btn scan;
     static Btn updateButton;
     static javax.swing.Timer auto;
-    static long next;
+    static IndexSchedule scheduleState;
+    private static long statusMinute;
+
+    static String scheduleDetail() {
+        return scheduleState == null ? "更新后可查看最近核对时间" :
+                scheduleState.detail(cfg, System.currentTimeMillis(), autoPaused);
+    }
     static volatile boolean settings = false;
     static volatile boolean querying = false;
 
@@ -1453,24 +1463,29 @@ public class DeskUI extends DeskLibrary {
 
     static void schedule() {
         OcrBackground.schedule();
-        if (auto != null) auto.stop();
-        connectMonitor();
-        autoPaused = false;
-        if (cfg.interval == 0 && monitor == null) return;
-        next = System.currentTimeMillis() + cfg.interval * 60000L;
-        editedAt = System.nanoTime();
+        if (auto != null) { auto.stop(); auto = null; }
+        // Rules and roots require a restart. Saving a theme or interval must not
+        // discard pending file events or start another full directory check.
+        if ((cfg.watch && !cfg.dirs.isEmpty()) != (monitor != null)) connectMonitor();
+        if (cfg.dirs.isEmpty() || (cfg.interval == 0 && monitor == null)) {
+            autoPaused = false;
+            return;
+        }
+        if (editedAt == 0) editedAt = System.nanoTime();
         auto = new javax.swing.Timer(monitor == null ? 15000 : 2000, e -> {
             if (monitor != null && monitor.offline) {
                 if (!busy && !settings && System.nanoTime() - retryMonitor >= 0) connectMonitor();
                 stats();
             }
             if (busy || DeskTabs.anyQuery() || QuickSearch.visible() || PreviewCenter.detached()
-                    || settings || autoPaused || cfg.dirs.isEmpty()) return;
+                    || settings || autoPaused || cfg.dirs.isEmpty() || scheduleState == null) return;
+            long wall = System.currentTimeMillis();
+            if (scheduleState.backingOff(wall)) return;
             long now = System.nanoTime();
-            boolean quick = monitor != null && monitor.fast();
+            boolean timed = scheduleState.due(cfg, wall);
+            boolean quick = !timed && monitor != null && monitor.fast();
             long quiet = TimeUnit.SECONDS.toNanos(quick ? 5 : 60);
             if ((frame.isFocused() && !focusIdle()) || (editedAt != 0 && now - editedAt < quiet)) return;
-            boolean timed = cfg.interval > 0 && System.currentTimeMillis() >= next;
             if (timed || (monitor != null && monitor.due(now))) refresh(true, !timed, false);
         });
         auto.start();
@@ -1571,6 +1586,7 @@ public class DeskUI extends DeskLibrary {
             return;
         }
         IndexDelta pending = monitor == null ? null : monitor.beginUpdate();
+        final IndexSchedule previous = scheduleState;
         autoPaused = false;
         begin(repair ? "正在修复索引" : "正在准备增量更新");
         hits.clear();
@@ -1582,7 +1598,11 @@ public class DeskUI extends DeskLibrary {
             long started = System.nanoTime();
             boolean success = false;
             boolean began = false;
+            IndexSchedule clock = previous != null ? previous :
+                IndexSchedule.load(cfg, System.currentTimeMillis(), LibraryStatus.interrupted(), active.size() == cfg.dirs.size());
+            boolean reconcile = clock.interrupted || clock.failures > 0;
             int ok = 0, fail = 0;
+            boolean ocrFull = false;
             String message;
             String action;
             try {
@@ -1591,7 +1611,7 @@ public class DeskUI extends DeskLibrary {
                 LibraryStatus.begin();
                 began = true;
                 if (repair) repair();
-                else if (background) updateScheduled(changedOnly ? pending : null);
+                else if (background && !reconcile) updateScheduled(changedOnly ? pending : null);
                 else update();
                 check();
                 stage = "正在核对索引和文件名";
@@ -1606,6 +1626,9 @@ public class DeskUI extends DeskLibrary {
                     try {
                         recognizeQueued(f);
                         ok++;
+                    } catch (OcrCapacity full) {
+                        ocrFull = true;
+                        break;
                     } catch (Exception e) {
                         check();
                         fail++;
@@ -1613,10 +1636,15 @@ public class DeskUI extends DeskLibrary {
                 }
                 check();
                 boolean partial = !repair && background && appliedDelta != null;
-                action = repair ? "已修复" : partial ? "局部更新" : "已更新";
+                action = repair ? "已修复" : partial && changedOnly && pending != null ? "局部更新" :
+                        partial ? "已核对变更日志" : "已更新";
                 message = (partial ? "已核对 " + appliedDelta.files.size() + " 个文件变动" : action + " " + rootsDone + " 个目录") +
                     (indexWarnings == 0 ? "" : "  ·  解析警告 " + indexWarnings) +
-                    (ok + fail == 0 ? "" : "  ·  OCR 成功 " + ok + "，失败 " + fail);
+                    (ok + fail == 0 ? "" : "  ·  OCR 已检查 " + (ok + fail) + " 份，失败 " + fail + " 份");
+                if (ocrFull) {
+                    action += "  ·  OCR 缓存已满";
+                    message += "  ·  OCR 缓存已满，本批已停止，原有结果已保留";
+                }
                 success = true;
             } catch (Throwable e) {
                 action = space ? "空间不足" : stop ? "已停止" : "未完成";
@@ -1634,16 +1662,22 @@ public class DeskUI extends DeskLibrary {
             catch (Exception ignored) {}
             if (began && !LibraryStatus.record(action, rootsDone, n, names.size(), indexWarnings, ok, fail,
                     System.nanoTime() - started)) message += "  ·  摘要写入失败";
+            // A whole-scope USN replay also counts, even when it found zero changes.
+            // A small WatchService-only batch must never starve the daily check.
+            final boolean paused = !success && (stop || space) && (monitor != null || cfg.interval > 0);
+            final IndexSchedule latestSchedule = clock.finish(System.currentTimeMillis(), success,
+                    !changedOnly || pending == null || appliedDelta == null, paused);
+            if (!latestSchedule.saved()) message += "  ·  未能保存更新进度";
             final int newCount = n;
             final String result = message;
             final boolean complete = success;
             final String latest = began ? LibraryStatus.mostRecent() : action;
             final long b = LibraryStatus.used();
             invokeLater(() -> {
-                if (complete && monitor != null && monitor.offline) connectMonitor();
                 if (monitor != null) monitor.endUpdate(complete, System.nanoTime());
-                if (!changedOnly || appliedDelta == null) next = System.currentTimeMillis() + cfg.interval * 60000L;
-                autoPaused = !complete && (monitor != null || cfg.interval > 0);
+                if (complete && monitor != null && monitor.offline) connectMonitor();
+                scheduleState = latestSchedule;
+                autoPaused = paused;
                 total = newCount;
                 indexSize = b;
                 lastUpdate = latest;
@@ -1658,7 +1692,8 @@ public class DeskUI extends DeskLibrary {
                 try { done(result); } finally { restoring = false; }
                 if (!complete) {
                     detail.setVisible(true);
-                    detail.setText(autoPaused ? "自动更新已暂停，请手动更新重试" : "可继续搜索，重新更新后核对文件变化");
+                    detail.setText(autoPaused ? "自动更新已暂停，请手动更新重试" :
+                            cfg.watch || cfg.interval > 0 ? scheduleDetail() : "可继续搜索，重新更新后核对文件变化");
                     meta.setToolTipText(" " + result);
                 }
             });
@@ -1721,6 +1756,8 @@ public class DeskUI extends DeskLibrary {
             dark = cfg.dark;
             searchMode = cfg.searchMode;
             lastUpdate = LibraryStatus.mostRecent();
+            scheduleState = IndexSchedule.load(cfg, System.currentTimeMillis(), LibraryStatus.interrupted(),
+                    active.size() == cfg.dirs.size() && loadWarnings == 0);
             extra = new File(base, "names.tsv");
             absent = new File(base, "absent.txt");
             readNames();
@@ -1740,7 +1777,9 @@ public class DeskUI extends DeskLibrary {
                     new javax.swing.Timer(1200, (e)->{
                         WakeSupport.receiveRequest();
                         FolderRequests.receive();
-                        if (busy || info.getText().startsWith("共享中") != SharePanel.activeSession()) stats();
+                        long minute = System.currentTimeMillis() / 60000L;
+                        if (busy || minute != statusMinute || info.getText().startsWith("共享中") != SharePanel.activeSession()) stats();
+                        statusMinute = minute;
                     }).start();
                     if (cfg.dirs.isEmpty()) meta.setText("打开设置中心，添加本地文件夹");
                     else if (loadWarnings > 0) meta.setText("部分旧索引无法加载，请检查并更新索引");

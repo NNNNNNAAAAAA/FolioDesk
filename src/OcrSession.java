@@ -74,6 +74,34 @@ final class OcrSession {
 
     // Poll in bounded chunks so a cancelled index job can terminate a hung OCR call.
     private String line() throws IOException, InterruptedException {
+        return line(100000);
+    }
+
+    // The child waits for this decision before emitting anything else. The
+    // sample and command are shared by all requested languages on this page.
+    OcrQuality prepare() throws IOException, InterruptedException {
+        String header = line(200000);
+        if (!header.startsWith("GRAY ") && !header.equals("NONE")) throw failure(-1);
+        OcrQuality quality = OcrQuality.probe(header);
+        check.run();
+        OutputStream commands = child.getOutputStream();
+        commands.write((quality.command() + "\n").getBytes(StandardCharsets.US_ASCII));
+        commands.flush();
+        if (quality != OcrQuality.KEEP) {
+            // Confirm actual application, including an optional GDI+ fallback.
+            // Keep the text-only reader from losing bytes to this line buffer.
+            String result = line();
+            if (result.equals("ORIGINAL")) quality = OcrQuality.KEEP;
+            else if (!result.equals("ADJUSTED")) throw failure(-1);
+            check.run();
+            commands.write("READ\n".getBytes(StandardCharsets.US_ASCII));
+            commands.flush();
+        }
+        bytes = 0;
+        return quality;
+    }
+
+    private String line(int limit) throws IOException, InterruptedException {
         ByteArrayOutputStream data = new ByteArrayOutputStream(96);
         while (true) {
             if (at == end) {
@@ -89,7 +117,7 @@ final class OcrSession {
             int from = at;
             while (at < end && buffer[at] != '\n') at++;
             data.write(buffer, from, at - from);
-            if (data.size() > 100000) throw new IOException("OCR 输出行过长");
+            if (data.size() > limit) throw new IOException("OCR 输出行过长");
             if (at < end) {
                 at++;
                 String line = data.toString("US-ASCII");
@@ -200,7 +228,11 @@ final class OcrSession {
     /** A manual job retains just the language names, never the pages or words. */
     static final class Report {
         private final Set<String> found = new LinkedHashSet<>(), missing = new LinkedHashSet<>();
-        private boolean multi;
+        private boolean multi, corrected, enhanced;
+        void prepared(OcrQuality quality) {
+            corrected |= quality.tenths != 0;
+            enhanced |= quality.black != 0;
+        }
         void add(Result page) {
             multi = true;
             if (!page.detected.equals("unknown")) Collections.addAll(found, page.detected.split("-"));
@@ -208,7 +240,8 @@ final class OcrSession {
         }
         String status(String text) {
             String note = text.isEmpty() ? "未识别到文字" : "OCR 已完成";
-            if (!multi) return text.isEmpty() ? note : note + "，可用连续词组检索";
+            String quality = (corrected ? " · 已纠偏" : "") + (enhanced ? " · 已增强对比度" : "");
+            if (!multi) return (text.isEmpty() ? note : note + "，可用连续词组检索") + quality;
             if (!text.isEmpty()) {
                 List<String> labels = new ArrayList<>();
                 if (found.contains("zh")) labels.add("中文");
@@ -217,7 +250,7 @@ final class OcrSession {
                 note += labels.isEmpty() ? " · 语言未确定" : " · 检测到" + String.join("、", labels);
             }
             if (!missing.isEmpty()) note += " · 缺少" + String.join("、", missing) + "语言包";
-            return note;
+            return note + quality;
         }
     }
 

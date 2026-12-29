@@ -448,10 +448,12 @@ public final class PreviewSmoke {
 
     private static void expiry(File sheet) throws Exception {
         try (PreviewPipe.Session session = new PreviewPipe.Session()) {
-            PreviewPipe request = new PreviewPipe(hit(sheet), CHINESE, 0, true, session);
+            PreviewPipe request = new PreviewPipe(hit(sheet), "採購合同", 0, true, session);
             CompletableFuture<VisualPage> rendered = new CompletableFuture<>();
             request.preview(rendered::complete, m -> rendered.completeExceptionally(new IOException(m)));
-            rendered.get(32, TimeUnit.SECONDS);
+            VisualPage page = rendered.get(32, TimeUnit.SECONDS);
+            expect(page.page == 3 && page.matches.size() == 1 && page.matches.get(0).label.contains("AB64"),
+                    "Traditional query did not locate the simplified cell in the isolated renderer");
             Process process = session.parked();
             expect(process != null && process.waitFor(18, TimeUnit.SECONDS) && session.parked() == null,
                     "Idle renderer did not expire");
@@ -524,6 +526,21 @@ public final class PreviewSmoke {
         SwingUtilities.invokeAndWait(() -> {
             expect(PreviewCenter.current.surface.renderer.parked() == children[0], "PDF process was not reused");
             expect(PreviewCenter.page(h) == 3, "Rotated PDF current page");
+            PreviewCenter.current.surface.search("FOLIO", -1);
+        });
+        waitPage(5);
+        SwingUtilities.invokeAndWait(() -> {
+            PreviewSurface visible = PreviewCenter.current.surface;
+            expect(visible.note.getText().contains("4/4"), "Reverse search begins at the final occurrence");
+            visible.priorHit.doClick(0);
+        });
+        waitPage(4);
+        SwingUtilities.invokeAndWait(() -> PreviewCenter.current.surface.nextHit.doClick(0));
+        waitPage(5);
+        SwingUtilities.invokeAndWait(() -> PreviewCenter.current.surface.nextHit.doClick(0));
+        waitPage(2);
+        SwingUtilities.invokeAndWait(() -> {
+            expect(PreviewCenter.current.surface.note.getText().contains("1/4"), "Hit buttons wrap across pages");
             PreviewCenter.select(hit(sheet), CHINESE, DeskStart.Config.FRAGMENT);
             PreviewCenter.toggle();
             PreviewCenter.select(hit(word), CHINESE, DeskStart.Config.FRAGMENT);
@@ -557,6 +574,9 @@ public final class PreviewSmoke {
             if (DeskUI.frame != null) DeskUI.frame.dispose();
         });
         expect(children[1].waitFor(5, TimeUnit.SECONDS), "Sheet process left after close");
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(DeskLibrary.temp.toPath())) {
+            expect(!entries.iterator().hasNext(), "Leftover preview helpers after Chinese search");
+        }
     }
 
     private static void run(String mode) throws Exception {

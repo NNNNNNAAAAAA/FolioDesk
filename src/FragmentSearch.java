@@ -384,8 +384,24 @@ final class FragmentSearch extends DeskLibrary {
 
         private static BitSet[] postings(IndexReader reader, BooleanSupplier cancelled, BitSet selected,
                                          BytesRef[] anchors, boolean han, boolean ids) throws IOException {
+            // Cache only complete anchor sets. A query narrowed by a Han phrase,
+            // metadata or filters must never poison a later, broader lookup.
+            byte[] commit = selected == null && anchors.length <= 5 ? SearchCandidates.commit(reader) : null;
+            String[] keys = commit == null ? null : new String[anchors.length];
             BitSet[] documents = new BitSet[anchors.length];
-            for (int i = 0; i < documents.length; i++) documents[i] = new BitSet();
+            int missing = 0;
+            for (int i = 0; i < documents.length; i++) {
+                if (keys != null) {
+                    keys[i] = SearchCandidates.key(commit, reader, anchors[i], han, ids);
+                    documents[i] = SearchCandidates.get(keys[i]);
+                }
+                if (documents[i] == null) {
+                    missing |= 1 << i;
+                    documents[i] = new BitSet();
+                }
+            }
+            poll(cancelled);
+            if (missing == 0) return documents;
             Terms terms = MultiFields.getTerms(reader, FIELD);
             if (terms == null) return documents;
             TermsEnum cursor = terms.iterator();
@@ -398,8 +414,10 @@ final class FragmentSearch extends DeskLibrary {
                 if ((count++ & 511) == 0) poll(cancelled);
                 BytesRef key = han || ids ? normalized(token, han, ids, chars, bytes) : token;
                 int hits = 0;
-                for (int i = 0; i < anchors.length; i++)
+                for (int bits = missing; bits != 0; bits &= bits - 1) {
+                    int i = Integer.numberOfTrailingZeros(bits);
                     if (contains(key, anchors[i])) hits |= 1 << i;
+                }
                 if (hits == 0) continue;
                 postings = cursor.postings(postings, PostingsEnum.NONE);
                 for (int id = postings.nextDoc(); id != PostingsEnum.NO_MORE_DOCS; id = postings.nextDoc()) {
@@ -409,6 +427,9 @@ final class FragmentSearch extends DeskLibrary {
                         documents[Integer.numberOfTrailingZeros(bits)].set(id);
                 }
             }
+            poll(cancelled);
+            if (keys != null) for (int i = 0; i < keys.length; i++)
+                if ((missing & (1 << i)) != 0) SearchCandidates.put(keys[i], documents[i]);
             return documents;
         }
     }
@@ -483,7 +504,8 @@ final class FragmentSearch extends DeskLibrary {
         this.filter = filter;
         this.ocr = ocr;
         this.seen = seen;
-        this.allowance = Math.min(allowance, MAX_CHECKS);
+        this.allowance = Math.min(allowance, query.quickPanel ? 12 : MAX_CHECKS);
+        if (query.quickPanel) remaining = 8 * MB;
         plan = new Plan(query.anchor, cfg.analyzer, query.hanVariants, query.idVariants);
     }
 
@@ -495,6 +517,7 @@ final class FragmentSearch extends DeskLibrary {
     private static final class Deadline extends RuntimeException {}
 
     private boolean slowSupplement() {
+        if (query.quickPanel) return System.nanoTime() - started > TimeUnit.MILLISECONDS.toNanos(1500);
         return supplement && large && System.nanoTime() - started > TimeUnit.MILLISECONDS.toNanos(LARGE_SUPPLEMENT_MS);
     }
 
@@ -592,6 +615,19 @@ final class FragmentSearch extends DeskLibrary {
                 String uid = (String)getId.invoke(doc);
                 if (uid != null && uid.startsWith("file://")) metadata(new File(uid.substring(7)), e.getKey(), uid);
                 if (result.truncated) return;
+            }
+            // The upstream file tree excludes solid archives. Their physical records
+            // live in the same Lucene index and still participate in filename matches.
+            if (cfg.archives) {
+                List<String> paths = new ArrayList<>();
+                FormatSupport.archivePaths(e.getValue(), paths, () -> { checkPlanning(); return false; });
+                for (String path : paths) {
+                    checkPlanning();
+                    result.scanned++;
+                    File file = new File(path);
+                    if (query.probe(file.getName(), this::checkPlanning)) metadata(file, e.getKey(), null);
+                    if (result.truncated) return;
+                }
             }
             rootNumber++;
         }
@@ -706,7 +742,7 @@ final class FragmentSearch extends DeskLibrary {
     private String verify(File file, Document doc, Object config, String parser) throws Exception {
         String name = file.getName();
         boolean extension = FormatSupport.supported(file);
-        if (name.regionMatches(true, name.length() - 4, ".zip", 0, 4)
+        if (FormatSupport.isArchive(FormatSupport.extension(name))
                 && (parser == null || !FormatSupport.current(parser))) {
             if (query.contextual) record(file, query.evaluate(file, null, ocr.get(file), true, this::checkQuery));
             return null;
@@ -716,7 +752,8 @@ final class FragmentSearch extends DeskLibrary {
             return null;
         }
         long length = file.length(), modified = file.lastModified();
-        if (length > MAX_DOCUMENT) { skip(file, SearchReport.TOO_LARGE); return null; }
+        if (query.quickPanel && extension) { skip(file, SearchReport.FORMAT); return null; }
+        if (length > (query.quickPanel ? 4 * MB : MAX_DOCUMENT)) { skip(file, SearchReport.TOO_LARGE); return null; }
         if (!Long.toString(length).equals(doc.get("size")) || !Long.toString(modified).equals(doc.get("last_modified"))) {
             skip(file, SearchReport.CHANGED);
             return null;
@@ -730,20 +767,35 @@ final class FragmentSearch extends DeskLibrary {
             return null;
         }
         if (result.checked >= allowance) return "本批已核验 " + result.checked + " 份候选";
-        if (length > remaining) return "本批候选文件大小已达上限 128 MB";
+        if (length > remaining) return query.quickPanel ? "快速核验已达上限" : "本批候选文件大小已达上限 128 MB";
         result.checked++;
         remaining -= length;
-        // Extraction can depend on the extension and the current set of ZIP
+        // Extraction can depend on the extension and the current set of archive
         // exclusions. Never reuse another file's cache, even for equal bytes.
         if (extension) {
-            if (formatBinary == null) formatBinary = new FormatBinary();
-            String text = FormatSupport.extract(file, formatBinary, cancelled);
+            IndexTextCache.Probe format = remaining >= 2 * length ?
+                    IndexTextCache.probeFormat(file, parser, cancelled) : null;
+            if (format != null) remaining -= format.bytesRead();
+            String text = format == null ? null : format.text;
+            if (text == null) {
+                if (formatBinary == null) formatBinary = new FormatBinary();
+                text = FormatSupport.extract(file, formatBinary, cancelled);
+            } else result.cached++;
             checkQuery();
             if (text == null || file.length() != length || file.lastModified() != modified || !canRead(file)) {
                 skip(file, text == null ? SearchReport.PARSE : SearchReport.CHANGED);
                 return null;
             }
-            record(file, query.evaluate(file, text, ocr.get(file), false, this::checkQuery));
+            if (format != null && format.text == null && remaining >= length) {
+                long charged = format.bytesRead();
+                format.store(text, cancelled);
+                remaining -= format.bytesRead() - charged;
+            }
+            SearchMatch match = query.evaluate(file, text, ocr.get(file), false, this::checkQuery);
+            if (match != null && !match.filename && !match.ocr && !match.positions.isEmpty()
+                    && FormatSupport.isArchive(FormatSupport.extension(name)))
+                match.text = PreviewText.includeMember(text, match.positions.get(0), match.text, match.ranges);
+            record(file, match);
             return null;
         }
         String body = null;

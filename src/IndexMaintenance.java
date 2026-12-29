@@ -45,6 +45,9 @@ final class IndexMaintenance extends DeskLibrary {
         }
         try (Directory source = (Directory)call(item, "getLuceneDir");
              DirectoryReader reader = DirectoryReader.open(source)) {
+            // Validate tagged RAR and 7z UIDs separately from the native tree.
+            // Still require an exact one-to-one count and unique live UIDs.
+            FormatSupport.archiveIds(reader, (File)call(item, "getCanonicalRootFile"), expected, cancel);
             if (reader.numDocs() != expected.size()) throw new Mismatch("索引树与正文记录数不同");
             Set<String> onlyUid = Collections.singleton("uid");
             for (LeafReaderContext ctx : reader.leaves()) {

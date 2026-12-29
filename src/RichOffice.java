@@ -43,6 +43,11 @@ final class RichOffice extends EngineBridge implements Closeable {
     @Override public void close() throws IOException { zip.close(); }
     boolean has(String name) { return name != null && zip.getEntry(name) != null; }
 
+    boolean small(String name, long cap) {
+        ZipEntry entry = zip.getEntry(name);
+        return entry != null && entry.getSize() <= cap;
+    }
+
     InputStream part(String name, long cap) throws IOException {
         ZipEntry entry = name == null ? null : zip.getEntry(name);
         if (entry == null || entry.isDirectory() || entry.getSize() > cap || entry.getSize() > remaining)
@@ -135,6 +140,27 @@ final class RichOffice extends EngineBridge implements Closeable {
         g.setColor(Color.WHITE);
         g.fillRect(0, 0, image.getWidth(), image.getHeight());
         return g;
+    }
+
+    static Color rgb(String value) {
+        if (value.length() == 8) value = value.substring(2);
+        if (value.length() != 6 || !value.matches("[0-9a-fA-F]{6}")) return null;
+        return new Color(Integer.parseInt(value, 16));
+    }
+
+    /** Keep a clipped cell's first match in view, including matches near the end. */
+    static String window(FontMetrics fm, String text, int width, int[] range) {
+        if (range == null || range[0] == 0) return fit(fm, text, width);
+        if (range[1] < 512 && fm.stringWidth(text.substring(0, range[1]) +
+                (range[1] == text.length() ? "" : "…")) <= width) return fit(fm, text, width);
+        int start = range[0];
+        int budget = width - fm.stringWidth("……") - fm.stringWidth(text.substring(start, range[1]));
+        while (budget > 0 && start > 0 && start > range[0] - 48) {
+            int cp = text.codePointBefore(start);
+            if ((budget -= fm.charWidth(cp)) < 0) break;
+            start -= Character.charCount(cp);
+        }
+        return fit(fm, (start > 0 ? "…" : "") + text.substring(start), width);
     }
 
     static String fit(FontMetrics metrics, String text, int width) {

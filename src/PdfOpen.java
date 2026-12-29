@@ -5,8 +5,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import org.apache.pdfbox.io.MemoryUsageSetting;
 import org.apache.pdfbox.pdmodel.PDDocument;
-import org.apache.pdfbox.pdmodel.PDPage;
-import org.apache.pdfbox.text.PDFTextStripper;
 
 /** Read only when the user requests opening a PDF. Never alter Windows file associations. */
 final class PdfOpen {
@@ -74,9 +72,9 @@ final class PdfOpen {
                 "-Ddesk.preview.han=" + PreviewMatch.han(), "-Ddesk.preview.ids=" + PreviewMatch.ids(),
                 "-XX:+ExitOnOutOfMemoryError", "-cp", pageClasspath(), "PdfOpen")
                 .redirectErrorStream(true).start();
-            try (DataOutputStream input = new DataOutputStream(p.getOutputStream())) {
+            try (DataOutputStream input = new DataOutputStream(new BufferedOutputStream(p.getOutputStream()))) {
                 input.writeUTF(pdf.getCanonicalPath());
-                input.writeUTF(term);
+                SearchVariants.sendPreviewTerm(input, term, PreviewMatch.han());
             }
             final Process child = p;
             final int[] answer = {0};
@@ -105,33 +103,17 @@ final class PdfOpen {
         return 0;
     }
 
-    private static final class Found extends IOException {
-        final int page;
-        Found(int page) { this.page = page; }
-    }
-
     static int locate(File file, final String term) throws IOException {
         if (!file.isFile() || file.length() > FILE_LIMIT || term.isEmpty()) return 0;
         try (PDDocument pdf = PDDocument.load(file, MemoryUsageSetting.setupMainMemoryOnly(64 * DeskStart.MB))) {
             if (!pdf.getCurrentAccessPermission().canExtractContent()) return 0;
-            final StringWriter buffer = new StringWriter();
-            PDFTextStripper pages = new PDFTextStripper() {
-                @Override protected void endPage(PDPage page) throws IOException {
-                    super.endPage(page);
-                    if (PreviewMatch.contains(buffer.toString(), term)) throw new Found(getCurrentPageNo());
-                    buffer.getBuffer().setLength(0);
-                }
-            };
-            pages.setEndPage(PAGE_LIMIT);
-            try { pages.writeText(pdf, buffer); }
-            catch (Found match) { return match.page; }
+            return DocumentRenderer.firstPage(pdf, term);
         }
-        return 0;
     }
 
     public static void main(String[] args) {
         try (DataInputStream input = new DataInputStream(System.in)) {
-            int page = locate(new File(input.readUTF()), input.readUTF());
+            int page = locate(new File(input.readUTF()), SearchVariants.readPreviewTerm(input));
             System.out.println("FOLIO_PAGE=" + page);
         } catch (Throwable problem) { System.exit(2); }
     }

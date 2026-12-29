@@ -8,6 +8,8 @@
 !/docs/search.png
 !/docs/formats.md
 !/docs/sharing.md
+!/docs/preview.md
+!/docs/ocr.md
 !/THIRD_PARTY.md
 !/build.ps1
 !/src/
@@ -37,6 +39,11 @@
 !/test/FormatSmoke22.java
 !/test/PreviewSmoke23.java
 !/test/ShareSmoke24.java
+!/test/ScheduleSmoke28.java
+!/test/ArchiveSmoke25.java
+!/test/OcrSmoke26.java
+!/test/SearchSmoke27.java
+!/test/PreviewSmoke28.java
 !/test/Acceptance.java
 !/test/AcceptanceCorpus.java
 !/test/acceptance.ps1

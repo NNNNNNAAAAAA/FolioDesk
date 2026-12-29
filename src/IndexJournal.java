@@ -79,6 +79,8 @@ final class IndexJournal extends DeskLibrary {
             data.writeUTF(cfg.include);
             data.writeUTF(cfg.exclude);
             data.writeBoolean(cfg.archives);
+            // 2.8 expands the set of archive formats. Reconcile older USN cursors before replaying.
+            data.writeInt(28);
             data.writeInt(cfg.dirs.size());
             require(active.size() == cfg.dirs.size());
             for (File root : cfg.dirs) {
@@ -279,6 +281,20 @@ final class IndexJournal extends DeskLibrary {
             if (!touched.isEmpty()) {
                 Set<Path> folders = new HashSet<>();
                 for (Long key : touched.keySet()) folders.add(dirs.get(key));
+                // An unprivileged USN delete can have no filename. Solid archives
+                // have no upstream tree node, so reconcile their physical UIDs too.
+                if (cfg.archives) for (Object item : active.values()) {
+                    List<String> archives = new ArrayList<>();
+                    FormatSupport.archivePaths(item, archives, () -> stop);
+                    for (String archived : archives) {
+                        check();
+                        Path path = Paths.get(archived);
+                        if (!folders.contains(path.getParent())) continue;
+                        if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) files.add(path.toFile());
+                        else require(Files.exists(path, LinkOption.NOFOLLOW_LINKS));
+                        require(files.size() <= IndexDelta.MAX_FILES);
+                    }
+                }
                 for (String line : DeskUI.names) {
                     check();
                     int tab = line.indexOf('\t');

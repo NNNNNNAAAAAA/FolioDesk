@@ -43,7 +43,8 @@ final class PreviewPipe {
         }
     }
 
-    /** Hold only the warmed JVM for one reader. A completed request owns no open document. */
+    /** A single warmed JVM can keep its checked Office layout for short page turns.
+     * A completed request owns no open document. */
     static final class Session implements AutoCloseable {
         private File file;
         private long bytes, stamp, generation;
@@ -411,7 +412,7 @@ final class PreviewPipe {
             input.writeLong(size);
             input.writeLong(modified);
             input.writeInt(target);
-            input.writeUTF(term);
+            SearchVariants.sendPreviewTerm(input, term, conf.hanVariants);
             input.writeBoolean(scan);
             input.flush();
             VisualPage result;

@@ -136,7 +136,7 @@ final class ResourcePanel extends DeskUI {
 
     private void confirmClear() {
         if (running || busy) return;
-        if (JOptionPane.showConfirmDialog(dialog, "仅删除本库可复用的压缩正文，保留文档、索引、OCR 和设置。\n"
+        if (JOptionPane.showConfirmDialog(dialog, "清空本库的压缩正文及内存中的候选编号，保留文档、索引、OCR 和设置。\n"
                 + "相同文件以后可能需要重新解析。操作会立即生效。", "清空正文复用缓存", JOptionPane.OK_CANCEL_OPTION,
                 JOptionPane.WARNING_MESSAGE) == JOptionPane.OK_OPTION) sample(true);
     }
@@ -158,7 +158,7 @@ final class ResourcePanel extends DeskUI {
                     stats();
                     if (!dialog.isDisplayable()) return;
                     refresh.setEnabled(true);
-                    clear.setEnabled(!busy && snapshot.cacheEntries > 0);
+                    clear.setEnabled(!busy && (snapshot.cacheEntries > 0 || SearchCandidates.bytes() > 0));
                     render(snapshot);
                     if (clean) state.setText("已清理 " + size(removed));
                 });
@@ -186,13 +186,15 @@ final class ResourcePanel extends DeskUI {
                 + "    ·    " + (cfg.adaptiveIndex ? s.throttled ? "忙时降速中" : "已启用忙时降速" : "已关闭忙时降速")
                 + (s.lastIndexMs <= 0 ? "" : String.format(Locale.ROOT, "    ·    上次用时 %.1f 秒", s.lastIndexMs / 1000.0)));
         fields[3].setText(s.journal + "   ·   已跳过 " + IndexReuse.saved() + " 次重复文件通知");
-        fields[4].setText(s.compression);
+        fields[4].setText(s.compression + "   ·   检索候选占用 " + size(SearchCandidates.bytes())
+                + "    命中 " + SearchCandidates.hits() + " 次");
         for (JLabel l : fields) l.setToolTipText(" " + l.getText());
         if (!s.trend.equals(trend.getText())) {
             trend.setText(s.trend);
             trend.setCaretPosition(0);
         }
         state.setText(s.lastUpdate.isEmpty() ? "每 30 秒更新磁盘统计" : s.lastUpdate);
+        state.setToolTipText(" " + scheduleDetail());
     }
 
     static void failures() {

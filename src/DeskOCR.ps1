@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: EPL-1.0
 param([string]$Source,[string]$Language,[switch]$Boxes,[int]$InputBytes=0,
-      [switch]$Session,[switch]$ListLanguages)
+      [switch]$Session,[switch]$ListLanguages,[switch]$Prepare)
 $ErrorActionPreference='Stop'
 if (!$Source -and !$Boxes -and !$ListLanguages) {
  [Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
@@ -503,8 +503,22 @@ function Write-FolioWordBoxes($words,$frame,[int]$index) {
   $halfW=0.5*([Math]::Abs($cos)*$box.Width+[Math]::Abs($sin)*$box.Height)
   $halfH=0.5*([Math]::Abs($sin)*$box.Width+[Math]::Abs($cos)*$box.Height)
   $cx+=$frame.X; $cy+=$frame.Y
-  $x0=[int](100000*($cx-$halfW)/$frame.PageW); $x1=[int](100000*($cx+$halfW)/$frame.PageW)
-  $y0=[int](100000*($cy-$halfH)/$frame.PageH); $y1=[int](100000*($cy+$halfH)/$frame.PageH)
+  $pw=$frame.PageW; $ph=$frame.PageH
+  if ($warp) {
+   # Undo the fitted rotation after Windows' own text angle and crop.
+   # Use the actual frame size for repairs at a different sampling scale.
+   $sx=$warp.OutW/$pw; $sy=$warp.OutH/$ph
+   $dx=($cx-$pw/2)*$sx; $dy=($cy-$ph/2)*$sy
+   $pw=$warp.W; $ph=$warp.H
+   $cx=$pw/2+$warp.Cos*$dx-$warp.Sin*$dy
+   $cy=$ph/2+$warp.Sin*$dx+$warp.Cos*$dy
+   $a=$halfW*$sx; $b=$halfH*$sy
+   $halfW=$warp.Cos*$a+[Math]::Abs($warp.Sin)*$b
+   $halfH=[Math]::Abs($warp.Sin)*$a+$warp.Cos*$b
+   if ($cx+$halfW -le 0 -or $cx-$halfW -ge $pw -or $cy+$halfH -le 0 -or $cy-$halfH -ge $ph) { continue }
+  }
+  $x0=[int](100000*($cx-$halfW)/$pw); $x1=[int](100000*($cx+$halfW)/$pw)
+  $y0=[int](100000*($cy-$halfH)/$ph); $y1=[int](100000*($cy+$halfH)/$ph)
   $encoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$word.Text))
   [Console]::WriteLine("$index $x0 $y0 $x1 $y1 $encoded")
  }
@@ -661,9 +675,7 @@ function Read-FolioLanguage($decoder){
  foreach ($text in $outputLines) { [Console]::WriteLine($text) }
 }
 
-function Read-LocalImage($stream) {
- $decoder=Wait-WinOperation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
- if (!$decoder.PixelWidth -or !$decoder.PixelHeight -or [long]$decoder.PixelWidth * $decoder.PixelHeight -gt 80000000) { exit 22 }
+function Read-FolioImage($decoder) {
  if (!$Session) { Read-FolioLanguage $decoder; return }
  # A single page, decoder and PowerShell process. The caller only requests
  # another language after inspecting the previous result. EOF cancels work.
@@ -681,6 +693,115 @@ function Read-LocalImage($stream) {
  }
 }
 
+# Sample only the current page. No full-size image or filename goes back to
+# Java. WIC applies the same EXIF orientation as in the actual language pass.
+function Get-FolioPixels($decoder,[double]$scale,[bool]$gray) {
+ $transform=New-Object Windows.Graphics.Imaging.BitmapTransform
+ $transform.ScaledWidth=[Math]::Max(1,[int]($decoder.PixelWidth*$scale))
+ $transform.ScaledHeight=[Math]::Max(1,[int]($decoder.PixelHeight*$scale))
+ # Area averaging can turn a black hairline into a pale stroke. Sample
+ # actual ink for the quality decision, keep area filtering for reduction.
+ if ($gray) { $transform.InterpolationMode='NearestNeighbor' }
+ else { $transform.InterpolationMode='Fant' }
+ $w=[Math]::Max(1,[int]($decoder.OrientedPixelWidth*$scale))
+ $h=[Math]::Max(1,[int]($decoder.OrientedPixelHeight*$scale))
+ $format=[Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8
+ $alpha=[Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied
+ # Some WIC codecs reject Gray8 in GetPixelDataAsync. Convert the small
+ # oriented sample instead, and send only one byte per pixel to the parent.
+ if ($gray) {
+  $bitmap=Wait-WinOperation ($decoder.GetSoftwareBitmapAsync($format,$alpha,$transform,[Windows.Graphics.Imaging.ExifOrientationMode]::RespectExifOrientation,[Windows.Graphics.Imaging.ColorManagementMode]::DoNotColorManage)) ([Windows.Graphics.Imaging.SoftwareBitmap])
+  try {
+   $luma=[Windows.Graphics.Imaging.SoftwareBitmap]::Convert($bitmap,[Windows.Graphics.Imaging.BitmapPixelFormat]::Gray8)
+   try {
+    if ($luma.PixelWidth -ne $w -or $luma.PixelHeight -ne $h -or $w -gt 384 -or $h -gt 384) { throw 'Invalid sample' }
+    $pixels=[byte[]]::new($w*$h)
+    $target=[System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions]::AsBuffer($pixels)
+    $luma.CopyToBuffer($target)
+    return "GRAY $w $h "+[Convert]::ToBase64String($pixels)
+   } finally { $luma.Dispose() }
+  } finally { $bitmap.Dispose() }
+ }
+ $provider=Wait-WinOperation ($decoder.GetPixelDataAsync($format,$alpha,$transform,[Windows.Graphics.Imaging.ExifOrientationMode]::RespectExifOrientation,[Windows.Graphics.Imaging.ColorManagementMode]::DoNotColorManage)) ([Windows.Graphics.Imaging.PixelDataProvider])
+ $pixels=$provider.DetachPixelData()
+ if ($pixels.Length -ne 4*$w*$h -or $w*$h -gt 3000000) { throw 'Invalid raster' }
+ [pscustomobject]@{W=$w; H=$h; Bytes=$pixels}
+}
+
+# Apply one bounded correction shared by all language passes. Keep a white
+# margin for the rotated corners and dispose the drawing surfaces before OCR.
+function Convert-FolioRaster($decoder,$buffer,[int]$tenths,[int]$black,[int]$white) {
+ if ([Math]::Abs($tenths) -gt 100 -or $black -lt 0 -or $white -gt 255 -or $white-$black -lt 9) { throw 'Invalid correction' }
+ Add-Type -AssemblyName System.Drawing
+ $angle=$tenths/10.0; $radians=$angle*[Math]::PI/180
+ $cos=[Math]::Cos($radians); $sin=[Math]::Sin($radians)
+ $ow=$decoder.OrientedPixelWidth*$cos+$decoder.OrientedPixelHeight*[Math]::Abs($sin)
+ $oh=$decoder.OrientedPixelHeight*$cos+$decoder.OrientedPixelWidth*[Math]::Abs($sin)
+ $scale=[Math]::Min(1.0,[Math]::Min(2044.0/[Math]::Max($ow,$oh),[Math]::Sqrt(2980000.0/($ow*$oh))))
+ $sourcePixels=Get-FolioPixels $decoder $scale $false
+ $w=$sourcePixels.W; $h=$sourcePixels.H
+ $outW=[int][Math]::Ceiling($w*$cos+$h*[Math]::Abs($sin))
+ $outH=[int][Math]::Ceiling($h*$cos+$w*[Math]::Abs($sin))
+ if ($outW*$outH -gt 3000000) { throw 'Correction too large' }
+ $pin=[Runtime.InteropServices.GCHandle]::Alloc($sourcePixels.Bytes,[Runtime.InteropServices.GCHandleType]::Pinned)
+ $inputImage=$outputImage=$graphics=$attrs=$null
+ try {
+  $inputImage=[Drawing.Bitmap]::new($w,$h,4*$w,[Drawing.Imaging.PixelFormat]::Format32bppPArgb,$pin.AddrOfPinnedObject())
+  $outputImage=[Drawing.Bitmap]::new($outW,$outH,[Drawing.Imaging.PixelFormat]::Format24bppRgb)
+  $graphics=[Drawing.Graphics]::FromImage($outputImage)
+  $graphics.Clear([Drawing.Color]::White)
+  $graphics.InterpolationMode='HighQualityBilinear'
+  $graphics.TranslateTransform($outW/2.0,$outH/2.0)
+  $graphics.RotateTransform(-$angle)
+  $graphics.TranslateTransform(-$w/2.0,-$h/2.0)
+  $attrs=[Drawing.Imaging.ImageAttributes]::new()
+  $matrix=[Drawing.Imaging.ColorMatrix]::new()
+  $gain=[Math]::Min(14.0,255.0/($white-$black))
+  $shift=1.0-$white*$gain/255.0
+  $matrix.Matrix00=$gain; $matrix.Matrix11=$gain; $matrix.Matrix22=$gain
+  $matrix.Matrix40=$shift; $matrix.Matrix41=$shift; $matrix.Matrix42=$shift
+  $attrs.SetColorMatrix($matrix)
+  $graphics.DrawImage($inputImage,[Drawing.Rectangle]::new(0,0,$w,$h),0,0,$w,$h,[Drawing.GraphicsUnit]::Pixel,$attrs)
+  $buffer.Capacity=64+(3*$outW+3)*$outH
+  $outputImage.Save($buffer,[Drawing.Imaging.ImageFormat]::Bmp)
+  $buffer.Position=0
+  [pscustomobject]@{W=$w; H=$h; OutW=$outW; OutH=$outH; Cos=$cos; Sin=$sin}
+ } finally {
+  foreach ($resource in @($attrs,$graphics,$inputImage,$outputImage)) { if ($resource) { $resource.Dispose() } }
+  $pin.Free()
+ }
+}
+
+function Read-LocalImage($stream) {
+ $decoder=Wait-WinOperation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+ if (!$decoder.PixelWidth -or !$decoder.PixelHeight -or [long]$decoder.PixelWidth * $decoder.PixelHeight -gt 80000000) { exit 22 }
+ $warp=$null
+ if (!$Prepare) { Read-FolioImage $decoder; return }
+ try {
+  $scale=[Math]::Min(1.0,384.0/[Math]::Max($decoder.PixelWidth,$decoder.PixelHeight))
+  $probe=Get-FolioPixels $decoder $scale $true
+ } catch { $probe='NONE' }
+ [Console]::WriteLine($probe)
+ $decision=[Console]::ReadLine()
+ if (!$decision) { return }
+ if ($decision -notmatch '^FIX (-?[0-9]{1,3}) ([0-9]{1,3}) ([0-9]{1,3})$') { Read-FolioImage $decoder; return }
+ $adjusted=$null
+ $memory=[IO.MemoryStream]::new()
+ try {
+  try {
+   $warp=Convert-FolioRaster $decoder $memory $Matches[1] $Matches[2] $Matches[3]
+   $adjusted=[System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($memory)
+   $decoder=Wait-WinOperation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($adjusted)) ([Windows.Graphics.Imaging.BitmapDecoder])
+  } catch { $warp=$null }
+  if ($warp) { [Console]::WriteLine('ADJUSTED') } else { [Console]::WriteLine('ORIGINAL') }
+  if ([Console]::ReadLine() -cne 'READ') { return }
+  Read-FolioImage $decoder
+ } finally {
+  if ($adjusted) { $adjusted.Dispose() }
+  $memory.Dispose()
+ }
+}
+
 if ($Boxes) {
  # Keep the selected page in memory. Paths, recognized content and word
  # coordinates are not written to a file or passed as command-line arguments.
@@ -691,7 +812,7 @@ if ($Boxes) {
   $buffer=New-Object byte[] 32768
   while ($true) {
    $want=$buffer.Length
-   if ($Session) {
+   if ($Session -or $InputBytes) {
     $want=[Math]::Min($want,[int]($InputBytes-$memory.Length))
     if (!$want) { break }
    }

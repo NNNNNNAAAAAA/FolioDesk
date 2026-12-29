@@ -31,9 +31,9 @@ final class PreviewText extends DeskLibrary {
                 return recognized(f, term);
             if (h.preview != null) return excerpt(h.source, h.preview, term, null);
             if (FormatSupport.supported(f)) {
-                String text = FormatSupport.extract(f);
+                String text = IndexTextCache.extractFormat(f, h.doc);
                 if (text != null && !text.trim().isEmpty())
-                    return excerpt(h.ext + " 正文", text, mode == Config.ADVANCED ? "" : term, null);
+                    return excerpt(h.ext + " 正文", text, mode == Config.ADVANCED ? "" : term, null, FormatSupport.isArchive(h.ext));
             }
             if (h.doc == null || h.kind == 5)
                 return excerpt("文件名", h.name + "\n\n此格式仅显示名称和位置。", term, null);
@@ -58,7 +58,26 @@ final class PreviewText extends DeskLibrary {
         return excerpt(view.page > 0 ? "OCR 第 " + view.page + " 页" : "OCR 文字", view.text, term, null);
     }
 
+    /** A clipped passage still needs the containing entry. Keep absolute hit positions unchanged. */
+    static String includeMember(String body, int hit, String excerpt, List<int[]> highlights) {
+        if (highlights.isEmpty()) return excerpt;
+        String heading = FormatSupport.memberHeading(body, hit);
+        if (heading.isEmpty()) return excerpt;
+        int at = excerpt.indexOf(heading);
+        if (at >= 0 && at <= highlights.get(0)[0]) return excerpt;
+        String prefix = heading + "\n";
+        for (int[] range : highlights) {
+            range[0] += prefix.length();
+            range[1] += prefix.length();
+        }
+        return prefix + excerpt;
+    }
+
     static PreviewText excerpt(String source, String original, String term, List<?> engine) {
+        return excerpt(source, original, term, engine, false);
+    }
+
+    private static PreviewText excerpt(String source, String original, String term, List<?> engine, boolean archive) {
         List<int[]> marks = new ArrayList<>();
         int off = 0;
         FragmentSearch.Needle needle = term.isEmpty() ? null : PreviewMatch.needle(term);
@@ -90,6 +109,7 @@ final class PreviewText extends DeskLibrary {
         for (int[] range : marks)
             if (range[0] >= left && range[1] <= right)
                 p.ranges.add(new int[]{range[0] + shift, range[1] + shift});
+        if (archive && !marks.isEmpty()) p.text = includeMember(original, marks.get(0)[0], p.text, p.ranges);
         return p;
     }
 }

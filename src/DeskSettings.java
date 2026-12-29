@@ -340,7 +340,7 @@ public class DeskSettings extends DeskUI {
         policy.add(common, "East");
         put(p, policy, 38);
         note(p, "移出只停止检索，保留原文件和已有索引。新增目录保存后需更新索引。");
-        opt(p, "压缩包内搜索", "读取 ZIP 内支持的文档。保存后需更新索引。", archives = new Toggle(draft.archives));
+        opt(p, "压缩包内搜索", "读取 ZIP、RAR 和 7z 中的文档。保存后需更新索引。", archives = new Toggle(draft.archives));
         return p;
     }
 
@@ -563,12 +563,12 @@ public class DeskSettings extends DeskUI {
             opt(p, "FolioDesk   " + PortableUpdates.version(), "软件更新与下方的文件索引更新相互独立。", new Btn("检查应用更新", 1, () -> PortableUpdates.check(false)));
             opt(p, "自动整理旧版本", "保留当前和上一版。跳过无法核对或已修改的文件夹。", pruneVersions = new Toggle(draft.pruneVersions));
         }
-        opt(p, "增量更新频率", "搜索或识别进行中时延后，单次只运行一项任务。", interval = pick(idx(draft.interval, 0, 15, 30, 60, 180, 360, 1440), "仅手动", "每 15 分钟", "每 30 分钟", "每小时", "每 3 小时", "每 6 小时", "每 24 小时"));
+        note(p, scheduleDetail());
+        opt(p, "定时增量更新", "从上次成功核对开始计时，错过后空闲时补一次。", interval = pick(idx(draft.interval, 0, 15, 30, 60, 180, 360, 1440), "关闭定时", "每 15 分钟", "每 30 分钟", "每小时", "每 3 小时", "每 6 小时", "每 24 小时"));
         opt(p, "目录变化后更新", "少量变动稳定 4 秒后核对，两轮至少间隔 15 秒。", watch = new Toggle(draft.watch));
         opt(p, "读取 NTFS 变更日志", "自动更新时尝试使用 USN。不可用时正常核对目录。", useJournal = new Toggle(draft.useJournal));
         opt(p, "系统忙时降速", "索引期间根据系统负载让出处理时间。", adaptiveIndex = new Toggle(draft.adaptiveIndex));
-        note(p, "开启监控后，启动时也会检查上次退出期间的变动。定时更新可作为补充。");
-        opt(p, "大表格预览上限", "超出后仍可使用默认程序打开。", preview = pick(idx(draft.preview, 1, 3, 5, 10), "1 MiB", "3 MiB", "5 MiB", "10 MiB"));
+        note(p, "监控会补查退出期间的改动。临时失败会延迟重试，手动停止或空间不足时暂停。");
         note(p, "批量变动会延后合并。目录改名、离线或事件丢失时重新检查所选目录。");
         note(p, "更新时可在主窗口请求停止。正在解析的文件可能需要一些时间才能结束。");
         return p;
@@ -690,7 +690,7 @@ public class DeskSettings extends DeskUI {
         JPanel p = stack();
         opt(p, "中文分词器", "标准按字切分，Ansj 使用中文词典分词。", analyzer = pick(draft.analyzer == 2 ? 1 : 0, "标准 · 当前推荐", "Ansj 中文分词"));
         opt(p, "默认搜索模式", "也可在主窗口搜索框旁临时切换。", searchChoice = pick(draft.searchMode, MODES));
-        opt(p, "智能补查", "完成词组搜索后，再查可能被分词漏掉的内容。", smartSearch = new Toggle(draft.smartSearch));
+        opt(p, "智能补查", "词组搜索后核验原文，快速浮窗也可补查编号中段。", smartSearch = new Toggle(draft.smartSearch));
         opt(p, "自动继续核验", "逐批显示结果，随时可停止。关闭后按 Ctrl + J 继续。", autoContinue = new Toggle(draft.autoContinue));
         opt(p, "简繁体互搜", "同时搜索常见简体和繁体写法。", hanVariants = new Toggle(draft.hanVariants));
         opt(p, "兼容型号写法", "查找全角编号、不同连字符和断行的型号。", idVariants = new Toggle(draft.idVariants));
@@ -915,7 +915,8 @@ public class DeskSettings extends DeskUI {
         });
         opt(p, "后台 PDF 页数", "仅后台队列使用，跳过已识别页。", ocrIdlePages = pick(idx(draft.ocrIdlePages, 10, 30, 100, 300, 512), "前 10 页", "前 30 页", "前 100 页", "前 300 页", "前 512 页"));
         opt(p, "后台进度", "查看、暂停或继续当前资料库的识别任务。", new Btn("后台识别队列", 0, () -> OcrBackground.show(box)));
-        note(p, "在预览区点击“OCR 页码”可指定 PDF 页码或范围，每次最多 10 页。");
+        note(p, "自动识别会跳过普通文字页。含扫描正文的混合页仍会检查。");
+        note(p, "在预览区点击“OCR 页码”可强制重新识别 PDF 页码或范围，每次最多 10 页。");
         opt(p, "识别失败记录", "查看本地失败原因，重试选中的文件或移除记录。", new Btn("查看与重试", 1, () -> LibraryTools.failures(this)));
         clearOcr = new Btn("清除 OCR 缓存", 0, this::removeCache);
         clearOcr.setEnabled(false);
@@ -960,6 +961,7 @@ public class DeskSettings extends DeskUI {
         opt(p, "界面字体", "用于搜索结果、预览与设置。", family = pick(Arrays.asList("Microsoft YaHei UI", "Microsoft YaHei", "SimSun", "DengXian").indexOf(draft.family), "微软雅黑 UI", "微软雅黑", "宋体", "等线"));
         opt(p, "文字大小", "以预览正文字号为基准。", size = pick(draft.scale + 1, "13  ·  紧凑", "14  ·  标准", "15  ·  适中", "16  ·  大号", "17  ·  特大"));
         opt(p, "结果与预览", "也可在主窗口拖动中间分隔条。", layout = pick(draft.layout, "均衡布局", "宽结果列表", "宽正文预览"));
+        opt(p, "表格预览上限", "超出后仍可使用默认程序打开。", preview = pick(idx(draft.preview, 1, 3, 5, 10), "1 MiB", "3 MiB", "5 MiB", "10 MiB"));
         return p;
     }
 
@@ -1038,6 +1040,7 @@ public class DeskSettings extends DeskUI {
             DeskTabs.invalidate();
             DeskActions.reset();
             cfg = draft;
+            if (cfg.cacheMiB == 0) worker.execute(SearchCandidates::clear);
             if (trim) worker.execute(() -> {
                 try { IndexTextCache.trim(draft.cacheMiB); }
                 catch (IOException e) {

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: EPL-1.0
 import com.sun.jna.Function;
 import com.sun.jna.WString;
+import java.io.DataInput;
+import java.io.DataOutput;
+import java.io.IOException;
 import java.util.*;
 
 /** Source-preserving search folds, never applied to stored documents or query syntax. */
@@ -58,8 +61,52 @@ final class SearchVariants {
 
     static boolean available() { return Han.simple != null; }
 
+    // Only the single-threaded PDF/preview child reads this table. It must not
+    // unpack another JNA dispatcher DLL just to match the current search term.
+    private static char[] readerForms;
+
     static int simplified(int cp) {
-        return cp >= FIRST && cp < END && Han.simple != null ? Han.simple[cp - FIRST] : cp;
+        if (cp < FIRST || cp >= END) return cp;
+        if (readerForms != null) {
+            char mapped = readerForms[cp - FIRST];
+            return mapped == 0 ? cp : mapped;
+        }
+        return Han.simple != null ? Han.simple[cp - FIRST] : cp;
+    }
+
+    // Only variants capable of comparing equal to a query character matter.
+    // Send each non-identity pair once, including when several terms share it.
+    static void sendPreviewTerm(DataOutput out, String term, boolean variants) throws IOException {
+        out.writeUTF(term);
+        BitSet forms = new BitSet();
+        if (variants) for (int i = 0; i < term.length(); i++) {
+            char ch = term.charAt(i);
+            if (ch < FIRST || ch >= END) continue;
+            String group = alternatives(ch);
+            for (int j = 1; j < group.length(); j++) forms.set(group.charAt(j) - FIRST);
+        }
+        out.writeShort(forms.cardinality());
+        for (int i = forms.nextSetBit(0); i >= 0; i = forms.nextSetBit(i + 1)) {
+            out.writeChar(i + FIRST);
+            out.writeChar(Han.simple[i]);
+        }
+    }
+
+    // One bounded buffer per reader process. A reused reader may receive a
+    // completely different query or switch from cross-script to literal matching.
+    static String readPreviewTerm(DataInput in) throws IOException {
+        String term = in.readUTF();
+        int count = in.readUnsignedShort();
+        if (count > END - FIRST) throw new IOException("Invalid character map");
+        if (readerForms == null) readerForms = new char[END - FIRST];
+        else Arrays.fill(readerForms, (char)0);
+        for (int i = 0; i < count; i++) {
+            char source = in.readChar(), target = in.readChar();
+            if (source < FIRST || source >= END || target < FIRST || target >= END
+                    || readerForms[source - FIRST] != 0) throw new IOException("Invalid character pair");
+            readerForms[source - FIRST] = target;
+        }
+        return term;
     }
 
     static String alternatives(int cp) {

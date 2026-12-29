@@ -153,6 +153,8 @@ final class IndexDelta extends DeskLibrary {
         final File root, tree;
         final Object item;
         final List<Edit> edits = new ArrayList<>();
+        final List<File> solid = new ArrayList<>();
+        Set<File> solidIndexed = Collections.emptySet();
         Batch(File root, Object item) throws Exception {
             this.root = root;
             this.item = item;
@@ -165,6 +167,18 @@ final class IndexDelta extends DeskLibrary {
             Object folder = parent(item, rel);
             if (folder == null || call(folder, "getSubFolder", file.getName()) != null) return false;
             Object old = call(folder, "getDocument", file.getName());
+            // These extensions are always excluded from native traversal.
+            // Their physical UIDs have no tree mutation or tree journal entry.
+            if (FormatSupport.solid(FormatSupport.extension(file.getName()))) {
+                if (old != null || expectedFailure != null) return false;
+                if (!Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) {
+                    BasicFileAttributes a = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                    if (!a.isRegularFile() || a.isOther() || a.isSymbolicLink()
+                            || !path.toRealPath().toString().equals(path.toString())) return false;
+                }
+                solid.add(file);
+                return true;
+            }
             if (expectedFailure != null && (old != expectedFailure || !(Boolean)call(old, "hasErrors"))) return false;
             if (old != null && call(old, "getHtmlFolder") != null) return false;
             BasicFileAttributes a = null;
@@ -224,7 +238,10 @@ final class IndexDelta extends DeskLibrary {
         }
 
         boolean execute() throws Exception {
-            if (edits.isEmpty()) return true;
+            if (edits.isEmpty()) {
+                if (!solid.isEmpty()) solidIndexed = FormatSupport.refresh(item, solid);
+                return true;
+            }
             stage = "正在增量更新  " + edits.size() + " 个文件";
             int additions = 0;
             try (RAMDirectory staged = new RAMDirectory()) {
@@ -291,7 +308,8 @@ final class IndexDelta extends DeskLibrary {
             }
             List<File> changed = new ArrayList<>();
             for (Edit edit : edits) changed.add(edit.file);
-            FormatSupport.refresh(item, changed);
+            changed.addAll(solid);
+            solidIndexed = FormatSupport.refresh(item, changed);
             for (Edit edit : edits)
                 IndexReuse.remember(edit.file, edit.before, edit.stamp, edit.staged);
             return true;
@@ -344,6 +362,8 @@ final class IndexDelta extends DeskLibrary {
                 if (edit.old != null && indexWarnings > 0 && (Boolean)call(edit.old, "hasErrors"))
                     indexWarnings--;
             }
+            files.addAll(batch.solid);
+            indexed.addAll(batch.solidIndexed);
             rootsDone++;
             indexedFiles += count(batch.item);
             check();

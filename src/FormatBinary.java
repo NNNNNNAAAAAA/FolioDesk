@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: EPL-1.0
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
 import java.util.concurrent.*;
 import javax.swing.text.DefaultStyledDocument;
 import javax.swing.text.rtf.RTFEditorKit;
@@ -9,7 +10,7 @@ import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.text.PDFTextStripper;
 
 /**
- * Isolate legacy Office, RTF and embedded PDF parsers from the search JVM.
+ * Isolate legacy Office, RTF, embedded PDF and native archive parsers from the search JVM.
  * The child sees bounded byte buffers, never a path supplied by a document.
  * Only one child is retained for the duration of a format update.
  */
@@ -17,6 +18,7 @@ final class FormatBinary implements AutoCloseable {
     interface Check { void run() throws IOException; }
     private final java.util.Set<String> warm = new java.util.HashSet<>();
     private Process child;
+    private Path workerTemp;
     boolean cold(String kind) { return child == null || !child.isAlive() || !warm.contains(kind); }
     private ExecutorService pipe;
     private DataInputStream in;
@@ -28,9 +30,13 @@ final class FormatBinary implements AutoCloseable {
         File bin = new File(System.getProperty("java.home"), "bin");
         File exe = new File(bin, File.separatorChar == '\\' ? "java.exe" : "java");
         String temp = System.getProperty("java.io.tmpdir");
+        workerTemp = Files.createTempDirectory("folio-reader-");
+        // Short-lived reader. Keep cold PDF and archive startup as light as the preview JVM.
         child = new ProcessBuilder(exe.getAbsolutePath(), "-Xms8m", "-Xmx96m", "-Xss1m", "-XX:+UseSerialGC",
+                "-XX:TieredStopAtLevel=1",
+                "-XX:+IgnoreUnrecognizedVMOptions", "-XX:-CreateCoredumpOnCrash", "-XX:ErrorFile=NUL",
                 "-Djava.awt.headless=true", "-Dfile.encoding=UTF-8", "-Duser.home=" + temp,
-                "-Djava.io.tmpdir=" + temp, "-Dpdfbox.fontcache=" + temp, "-cp",
+                "-Djava.io.tmpdir=" + workerTemp, "-Dpdfbox.fontcache=" + temp, "-cp",
                 System.getProperty("java.class.path"), "FormatBinary").redirectErrorStream(true).start();
         in = new DataInputStream(new BufferedInputStream(child.getInputStream()));
         out = new DataOutputStream(new BufferedOutputStream(child.getOutputStream()));
@@ -42,17 +48,7 @@ final class FormatBinary implements AutoCloseable {
     }
 
     String text(String kind, byte[] input, Check check) throws IOException {
-        check.run();
-        if (input.length > FormatDocuments.MAX_SOURCE) throw new FormatDocuments.Limit();
-        try { start(); }
-        catch (IOException unavailable) { throw new FormatDocuments.Retry(unavailable); }
-        DataOutputStream toChild = out;
-        DataInputStream fromChild = in;
-        Future<String> reply = pipe.submit(() -> {
-            toChild.writeUTF(kind);
-            toChild.writeInt(input.length);
-            toChild.write(input);
-            toChild.flush();
+        return request(kind, input, check, fromChild -> {
             int n = fromChild.readInt();
             if (n == -1) return "";
             if (n < 0 || n > FormatDocuments.MAX_CHARS * 4) throw new IOException("读取器返回的文档过长");
@@ -60,11 +56,29 @@ final class FormatBinary implements AutoCloseable {
             fromChild.readFully(data);
             return new String(data, StandardCharsets.UTF_8);
         });
+    }
+
+    interface Response<T> { T read(DataInputStream in) throws IOException; }
+
+    <T> T request(String kind, byte[] input, Check check, Response<T> response) throws IOException {
+        check.run();
+        if (input.length > FormatDocuments.MAX_SOURCE) throw new FormatDocuments.Limit();
+        try { start(); }
+        catch (IOException unavailable) { throw new FormatDocuments.Retry(unavailable); }
+        DataOutputStream toChild = out;
+        DataInputStream fromChild = in;
+        Future<T> reply = pipe.submit(() -> {
+            toChild.writeUTF(kind);
+            toChild.writeInt(input.length);
+            toChild.write(input);
+            toChild.flush();
+            return response.read(fromChild);
+        });
         try {
             for (;;) {
                 check.run();
                 try {
-                    String result = reply.get(100, TimeUnit.MILLISECONDS);
+                    T result = reply.get(100, TimeUnit.MILLISECONDS);
                     warm.add(kind);
                     return result;
                 }
@@ -90,6 +104,8 @@ final class FormatBinary implements AutoCloseable {
         warm.clear();
         if (p != null) {
             if (p.isAlive()) p.destroyForcibly();
+            try { p.waitFor(500, TimeUnit.MILLISECONDS); }
+            catch (InterruptedException stopped) { Thread.currentThread().interrupt(); }
             try { p.getInputStream().close(); } catch (IOException ignored) {}
             try { p.getOutputStream().close(); } catch (IOException ignored) {}
         }
@@ -97,6 +113,28 @@ final class FormatBinary implements AutoCloseable {
         pipe = null;
         in = null;
         out = null;
+        // JNA 3.2.7 unpacks its own dispatcher DLL. Forced process cleanup
+        // bypasses its shutdown hook. Only remove that helper in our private
+        // worker directory, never scan or delete files in the shared temp root.
+        Path own = workerTemp;
+        workerTemp = null;
+        if (own != null) try {
+            if (!Files.isDirectory(own, LinkOption.NOFOLLOW_LINKS) || !own.toRealPath().equals(own)) return;
+            try (DirectoryStream<Path> files = Files.newDirectoryStream(own, "jna*.dll")) {
+                for (Path file : files) {
+                    if (file.getFileName().toString().matches("jna[0-9]+\\.dll")
+                            && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+                        try { Files.deleteIfExists(file); }
+                        catch (IOException stillMapped) {
+                            // Windows may keep the DLL mapped for a moment after exit.
+                            own.toFile().deleteOnExit();
+                            file.toFile().deleteOnExit();
+                        }
+                    }
+                }
+            }
+            Files.deleteIfExists(own);
+        } catch (IOException ignored) {}
     }
 
     private static String parse(String kind, byte[] data) throws Exception {
@@ -152,6 +190,11 @@ final class FormatBinary implements AutoCloseable {
             guard.schedule(timeout, 35000L);
             byte[] result = null;
             try {
+                if ("7z".equals(kind) || "rar".equals(kind)) {
+                    FormatArchive.send(kind, data, sink);
+                    sink.flush();
+                    continue;
+                }
                 String text = parse(kind, data);
                 if (text != null && text.length() <= FormatDocuments.MAX_CHARS)
                     result = text.getBytes(StandardCharsets.UTF_8);

@@ -83,7 +83,14 @@ final class QueryPanel extends DeskUI {
         JPanel form = new JPanel(new GridLayout(5, 1, 0, 9));
         form.setOpaque(false);
         form.add(inputRow("路径包含", path));
-        form.add(inputRow("扩展名", extensions));
+        JPanel fileTypes = pane(6, 0);
+        fileTypes.add(extensions);
+        if (cfg != null && cfg.archives) {
+            Btn archives = new Btn("压缩包", 0, () -> extensions.setText("zip, rar, 7z"));
+            archives.setToolTipText("筛选 ZIP、RAR 和 7z 压缩包");
+            fileTypes.add(archives, "East");
+        }
+        form.add(inputRow("扩展名", fileTypes));
         JPanel sizes = new JPanel(new GridLayout(1, 2, 14, 0));
         sizes.setOpaque(false);
         sizes.add(inputRow("最小 MiB", minimum));

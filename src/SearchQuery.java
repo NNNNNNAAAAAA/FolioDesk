@@ -10,7 +10,7 @@ import java.util.regex.Matcher;
 final class SearchQuery {
     static final int MAX_TERMS = 12;
     final String anchor;
-    final boolean contextual, fullScan, quickSlides, hanVariants, idVariants;
+    final boolean contextual, fullScan, quickSlides, hanVariants, idVariants, quickPanel;
     private final boolean whole;
     private final FragmentSearch.Needle anchorWord;
     private final SearchRegex regex;
@@ -26,13 +26,25 @@ final class SearchQuery {
         if (options.wholeWords || options.caseSensitive || !options.exclude.trim().isEmpty())
             return DeskStart.Config.FRAGMENT;
         // Tokenizers can treat different punctuation as the same separator in part numbers.
-        // On a full smart query, verify the literal identifier before displaying any result.
-        if (mode == DeskStart.Config.PHRASE && options.smart && options.resultLimit == DeskSearch.LIMIT
+        // Verify the literal identifier before displaying any smart result.
+        if (mode == DeskStart.Config.PHRASE && options.smart && (options.resultLimit == DeskSearch.LIMIT || options.quickPanel)
                 && (identifier(text) || options.idVariants && SearchVariants.compactModel(text)))
             return DeskStart.Config.FRAGMENT;
         if (mode != DeskStart.Config.AUTO) return mode;
         return DeskLibrary.cfg.analyzer == 0 && text.codePoints().allMatch(FragmentSearch::han)
             ? DeskStart.Config.PHRASE : DeskStart.Config.FRAGMENT;
+    }
+
+    static boolean infix(String text) {
+        if (text.length() < 3 || text.length() > FragmentSearch.MAX_LENGTH) return false;
+        int letters = 0, digits = 0;
+        for (int i = 0; i < text.length(); i++) {
+            int cp = SearchVariants.width(text.charAt(i));
+            if (!SearchVariants.part(cp)) return false;
+            if (cp >= '0' && cp <= '9') digits++;
+            else letters++;
+        }
+        return digits > 0 || letters >= 4;
     }
 
     static boolean identifier(String text) {
@@ -81,6 +93,7 @@ final class SearchQuery {
         if (term.length() > FragmentSearch.MAX_LENGTH || options.exclude.length() > FragmentSearch.MAX_LENGTH)
             throw new IllegalArgumentException("搜索词和排除词各最多 256 个字符。");
         whole = options.wholeWords;
+        quickPanel = options.quickPanel;
         Comparator<String> order = options.caseSensitive ? Comparator.naturalOrder() : String.CASE_INSENSITIVE_ORDER;
         Set<String> include = new TreeSet<>(order), exclude = new TreeSet<>(order);
         split(options.exclude, exclude, exclude);

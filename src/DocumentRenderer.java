@@ -115,6 +115,10 @@ public final class DocumentRenderer {
     }
 
     static VisualPage render(File file, int wanted, String term, boolean scan) throws Exception {
+        return render(file, wanted, term, scan, null);
+    }
+
+    private static VisualPage render(File file, int wanted, String term, boolean scan, Prepared prepared) throws Exception {
         String type = extension(file);
         if (!file.isFile() || !file.toPath().toRealPath().equals(file.toPath()) || file.length() > 50L << 20
                 || !supports(type) || term.length() > 256) throw new IOException("原件不可用");
@@ -131,6 +135,9 @@ public final class DocumentRenderer {
             if (type.matches("GIF|TIFF?")) result.warning = "仅显示第一帧";
             return result;
         }
+        if (prepared != null && !Boolean.getBoolean("desk.preview.compact") &&
+                file.length() <= 16L << 20 && type.matches("DOCX?|XLSX?"))
+            return prepared.page(type, wanted, term);
         return RichOffice.render(file, type, wanted, term);
     }
 
@@ -171,7 +178,19 @@ public final class DocumentRenderer {
         return VisualPage.scale(crop.getWidth(), crop.getHeight(), 3f);
     }
 
-    private static final class Budget extends IOException {}
+    private static final class Budget extends RuntimeException {}
+
+    // PDF-XChange and the visual reader must agree on reading order,
+    // variant matching and the same underlying physical page number.
+    static int firstPage(PDDocument pdf, String term) throws IOException {
+        VisualPage result = new VisualPage();
+        int last = Math.min(pdf.getNumberOfPages(), PdfOpen.PAGE_LIMIT);
+        PageReader reader = new PageReader(result, term, 1, last, System.nanoTime() + TimeUnit.SECONDS.toNanos(8));
+        reader.firstOnly = true;
+        try { reader.writeText(pdf, new StringWriter()); }
+        catch (Budget stop) { return 0; }
+        return result.matches.isEmpty() ? 0 : result.matches.get(0).page;
+    }
 
     /** Use the PDF text matrix and crop box in the same orientation as PDFRenderer. */
     private static final class PageReader extends PDFTextStripper {
@@ -180,36 +199,67 @@ public final class DocumentRenderer {
         final long until;
         VisualPage.Lines lines;
         float scale;
-        int glyphs;
+        final int first, last;
+        int glyphs, number;
+        boolean firstOnly;
         PageReader(VisualPage result, String term, int first, int last, long until) throws IOException {
             this.result = result;
             this.term = term;
             this.until = until;
-            setStartPage(first);
-            setEndPage(last);
+            this.first = first;
+            this.last = last;
             setSortByPosition(true);
         }
 
+        @Override protected void processPages(PDPageTree pages) throws IOException {
+            // PDFTextStripper's default range filter still walks the whole
+            // page tree. A page turn only needs a single direct lookup.
+            if (first == last) {
+                number = first;
+                PDPage page = pages.get(first - 1);
+                if (page.hasContents()) processPage(page);
+                return;
+            }
+            for (PDPage page : pages) {
+                if (System.nanoTime() > until) throw new Budget();
+                if (++number >= first && page.hasContents()) processPage(page);
+                if (number >= last || firstOnly && !result.matches.isEmpty()) break;
+            }
+        }
+
         @Override protected void startPage(PDPage page) throws IOException {
-            if (System.nanoTime() > until || result.matches.size() >= VisualPage.MATCHES) throw new Budget();
+            if (result.matches.size() >= VisualPage.MATCHES) {
+                result.capped = true;
+                throw new Budget();
+            }
+            if (System.nanoTime() > until) throw new Budget();
             super.startPage(page);
-            scale = pdfScale(page);
+            if (!firstOnly) scale = pdfScale(page);
             lines = new VisualPage.Lines();
             glyphs = 0;
         }
 
+        @Override protected void processTextPosition(TextPosition p) {
+            // Bound the text stripper before it stores and sorts all glyphs.
+            if (++glyphs > 50000 || ((glyphs & 1023) == 0 && System.nanoTime() > until)) throw new Budget();
+            super.processTextPosition(p);
+        }
+
         @Override protected void writeString(String text, List<TextPosition> positions) throws IOException {
             for (TextPosition p : positions) {
-                if (++glyphs > 50000 || ((glyphs & 1023) == 0 && System.nanoTime() > until)) throw new Budget();
                 String value = p.getUnicode();
                 if (value == null || value.isEmpty()) continue;
+                if (value.length() == 1 && value.charAt(0) >= '\uFB00' && value.charAt(0) <= '\uFB06')
+                    value = java.text.Normalizer.normalize(value, java.text.Normalizer.Form.NFKC);
+                if (lines.text.length() + value.length() > 200000) throw new Budget();
+                if (firstOnly) { lines.word(value, null); continue; }
                 float x = p.getX() * scale, y = p.getY() * scale;
                 float advance = p.getWidthDirAdj() * scale;
                 float height = Math.max(p.getHeightDir(), p.getFontSizeInPt() * .78f) * scale;
                 Rectangle box = null;
+                int angle = Math.floorMod(p.getRotation() - Math.round(p.getDir()), 360);
                 if (Float.isFinite(x) && Float.isFinite(y) && advance > 0 && advance < 10000
                         && height > 0 && height < 10000) {
-                    int angle = Math.floorMod(p.getRotation() - Math.round(p.getDir()), 360);
                     switch (angle) {
                         case 0: box = area(x, y - 1.16f * height, advance, 1.46f * height); break;
                         case 90: box = area(x - .30f * height, y, 1.46f * height, advance); break;
@@ -217,7 +267,7 @@ public final class DocumentRenderer {
                         case 270: box = area(x - 1.16f * height, y - advance, 1.46f * height, advance); break;
                     }
                 }
-                lines.word(value, box);
+                lines.word(value, box, angle == 90 || angle == 270);
             }
         }
 
@@ -237,10 +287,60 @@ public final class DocumentRenderer {
         @Override protected void endPage(PDPage page) throws IOException {
             super.endPage(page);
             if (lines != null) {
-                int n = getCurrentPageNo();
-                lines.locate(result, n, term, "第 " + n + " 页");
+                if (firstOnly) {
+                    if (PreviewMatch.contains(lines.text.toString(), term)) result.add(number, "");
+                } else lines.locate(result, number, term, "第 " + number + " 页");
                 lines = null;
             }
+        }
+    }
+
+    /** One isolated worker, one source. Retain only a bounded parsed model
+     * for quick page turns until the existing 12-second idle expiry. All
+     * source handles close before sending the raster to the caller. */
+    static final class Prepared {
+        private final File source;
+        private byte[] fingerprint;
+        private String phrase;
+        private RichWorkbook workbook;
+        private RichDocument document;
+
+        Prepared(File source) { this.source = source; }
+
+        private byte[] digest() throws Exception {
+            java.security.MessageDigest d = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[65536];
+            try (InputStream input = new FileInputStream(source)) {
+                int count, bytes = 0;
+                while ((count = input.read(buf)) >= 0) {
+                    if ((bytes += count) > 16 << 20) throw new java.util.ConcurrentModificationException();
+                    d.update(buf, 0, count);
+                }
+            }
+            return d.digest();
+        }
+
+        VisualPage page(String type, int wanted, String term) throws Exception {
+            byte[] current = digest();
+            if (fingerprint != null && !java.util.Arrays.equals(fingerprint, current))
+                throw new java.util.ConcurrentModificationException();
+            fingerprint = current;
+            VisualPage result;
+            if (type.startsWith("XLS")) {
+                if (workbook == null) workbook = RichWorkbook.open(source, type);
+                result = workbook.view(wanted, term);
+            } else {
+                if (!term.equals(phrase)) document = null;
+                if (document == null) document = RichDocument.open(source, type, term);
+                phrase = term;
+                result = document.view(type, wanted);
+            }
+            Runtime rt = Runtime.getRuntime();
+            if (result.total <= 1 || rt.maxMemory() - (rt.totalMemory() - rt.freeMemory()) < 64L << 20) {
+                workbook = null;
+                document = null;
+            }
+            return result;
         }
     }
 
@@ -248,8 +348,9 @@ public final class DocumentRenderer {
         DataInputStream in = new DataInputStream(new BufferedInputStream(System.in));
         File file = new File(in.readUTF());
         long size = in.readLong(), time = in.readLong();
+        Prepared prepared = session ? new Prepared(file) : null;
         for (;;) {
-            frame(in, out, file, size, time);
+            frame(in, out, file, size, time, prepared);
             if (!session) return;
             String next;
             try { next = in.readUTF(); }
@@ -260,12 +361,13 @@ public final class DocumentRenderer {
     }
 
     // Frame-local objects, including the result raster, are unreachable before waiting for another page.
-    private static void frame(DataInputStream in, DataOutputStream out, File file, long size, long time) throws Exception {
+    private static void frame(DataInputStream in, DataOutputStream out, File file, long size, long time,
+                              Prepared prepared) throws Exception {
         int page = in.readInt();
-        String term = in.readUTF();
+        String term = SearchVariants.readPreviewTerm(in);
         boolean scan = in.readBoolean();
         if (file.length() != size || file.lastModified() != time) throw new java.util.ConcurrentModificationException();
-        VisualPage view = render(file, page, term, scan);
+        VisualPage view = render(file, page, term, scan, prepared);
         if (file.length() != size || file.lastModified() != time) throw new java.util.ConcurrentModificationException();
         view.send(out);
     }

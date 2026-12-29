@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: EPL-1.0
-/** The isolated reader receives just two booleans, never the user profile. */
+/** Isolated readers get the matching flags and query-specific variants, never the user profile. */
 final class PreviewMatch {
     private PreviewMatch() {}
     static boolean han() {

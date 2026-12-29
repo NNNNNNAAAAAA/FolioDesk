@@ -136,18 +136,42 @@ final class IndexTextCache extends DeskLibrary {
     }
 
     static Probe probe(File file, Object config, String parser, BooleanSupplier cancel) {
+        return probe(file, config, parser, cancel, false);
+    }
+
+    static Probe probeFormat(File file, String parser, BooleanSupplier cancel) {
+        if (parser == null || !parser.startsWith("FolioFormat") || !FormatSupport.supported(file)
+                || FormatSupport.isArchive(FormatSupport.extension(file.getName())) && !FormatSupport.current(parser))
+            return new Probe();
+        return probe(file, null, parser, cancel, true);
+    }
+
+    // Only cache complete, confirmed parser results. Never the short preview or search excerpt.
+    static String extractFormat(File file, Object doc) throws Exception {
+        String parser = doc == null ? null : (String)call(doc, "getParserName");
+        Probe probe = probeFormat(file, parser, null);
+        if (probe.text != null) return probe.text;
+        String body = FormatSupport.extract(file);
+        probe.store(body, null);
+        return body;
+    }
+
+    private static Probe probe(File file, Object config, String parser, BooleanSupplier cancel, boolean format) {
         Probe p = new Probe();
-        if (cfg == null || base == null || cfg.cacheMiB <= 0 || parser == null || config == null || file == null)
+        if (cfg == null || base == null || cfg.cacheMiB <= 0 || parser == null || (!format && config == null) || file == null)
             return p;
         int dot = file.getName().lastIndexOf('.');
-        if (dot < 0 || !(parser.equals("PdfParser") || parser.startsWith("MS")
+        if (dot < 0 || !format && !(parser.equals("PdfParser") || parser.startsWith("MS")
                 || parser.startsWith("OpenOffice") || parser.equals("RtfParser"))) return p;
         try {
             poll(cancel);
             p.start = IndexDuplicates.attributes(file);
             if (p.start == null || p.start.size() == 0 || p.start.size() > FILE_LIMIT) return p;
             p.file = file;
-            p.profile = profile(config, parser, file.getName().substring(dot + 1).toLowerCase(Locale.ROOT));
+            // Archive member eligibility depends on the physical path, the rules and parser revision.
+            // These inputs are hashed only, never persisted in the cache header.
+            p.profile = format ? "FolioDesk/2.8\0" + parser + '\0' + file.getPath() + '\0' + cfg.include + '\0' + cfg.exclude
+                    : profile(config, parser, file.getName().substring(dot + 1).toLowerCase(Locale.ROOT));
             p.folder = root();
             p.key = p.digest(cancel);
             if (p.key == null) return p;
@@ -347,6 +371,7 @@ final class IndexTextCache extends DeskLibrary {
     }
 
     static synchronized long clear() throws IOException {
+        SearchCandidates.clear();
         scan(root(), null);
         return prune(0, true, null);
     }

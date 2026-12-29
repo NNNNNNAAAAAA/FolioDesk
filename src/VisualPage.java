@@ -62,6 +62,18 @@ final class VisualPage {
         return page;
     }
 
+    /** A prepared Office layout owns coordinates only, never the displayed raster. */
+    VisualPage frame(int wanted) throws IOException {
+        VisualPage page = new VisualPage();
+        page.total = total;
+        page.capped = capped;
+        page.warning = warning;
+        page.matches.addAll(matches);
+        page.tabs.addAll(tabs);
+        page.choose(wanted);
+        return page;
+    }
+
     static float scale(float width, float height, float max) throws IOException {
         if (!(width > 0 && height > 0) || !Float.isFinite(width) || !Float.isFinite(height))
             throw new IOException("原件尺寸无效");
@@ -89,16 +101,32 @@ final class VisualPage {
         private static final class Glyph {
             final int from, to;
             final Rectangle box;
-            Glyph(int from, int to, Rectangle box) { this.from = from; this.to = to; this.box = box; }
+            final boolean vertical;
+            Glyph(int from, int to, Rectangle box, boolean vertical) {
+                this.from = from;
+                this.to = to;
+                this.box = box;
+                this.vertical = vertical;
+            }
         }
-        void word(String word, Rectangle box) {
+        void word(String word, Rectangle box) { word(word, box, false); }
+        void word(String word, Rectangle box, boolean vertical) {
             if (word == null || word.isEmpty()) return;
             int start = text.length();
             text.append(word);
-            if (box != null) spans.add(new Glyph(start, text.length(), box));
+            if (box != null) spans.add(new Glyph(start, text.length(), box, vertical));
         }
         void separator(char c) {
             if (text.length() > 0 && text.charAt(text.length() - 1) != c) text.append(c);
+        }
+        // Compare both ends of a run. Reversed or vertical text on a
+        // rotated PDF must not use a separate rectangle for each glyph.
+        private static boolean adjacent(Rectangle a, Rectangle b, boolean vertical) {
+            int height = vertical ? Math.max(a.width, b.width) : Math.max(a.height, b.height);
+            double distance = vertical ? a.getCenterX() - b.getCenterX() : a.getCenterY() - b.getCenterY();
+            double gap = vertical ? Math.max(a.y - b.getMaxY(), b.y - a.getMaxY())
+                    : Math.max(a.x - b.getMaxX(), b.x - a.getMaxX());
+            return Math.abs(distance) <= height * .35 && gap < Math.max(height, 3);
         }
         void locate(VisualPage results, int page, String term, String label) {
             if (term.isEmpty() || text.length() == 0) return;
@@ -114,14 +142,15 @@ final class VisualPage {
                 if (spot == null) return;
                 while (k < spans.size() && spans.get(k).to <= range[0]) k++;
                 Rectangle previous = null;
+                boolean vertical = false;
                 for (int j = k; j < spans.size() && spans.get(j).from < range[1]; j++) {
-                    Rectangle rect = spans.get(j).box;
+                    Glyph glyph = spans.get(j);
+                    Rectangle rect = glyph.box;
                     if (rect.isEmpty()) continue;
-                    if (previous != null && Math.abs(previous.getCenterY() - rect.getCenterY())
-                            <= Math.max(previous.height, rect.height) * 0.35
-                            && rect.x >= previous.x && rect.x - previous.getMaxX() < Math.max(rect.height, 3)) {
+                    if (previous != null && vertical == glyph.vertical && adjacent(previous, rect, vertical)) {
                         previous.add(rect);
                     } else {
+                        vertical = glyph.vertical;
                         previous = new Rectangle(rect);
                         spot.box(previous);
                     }

@@ -19,7 +19,9 @@ final class PreviewSurface extends DeskUI {
     final JTextField pageNumber = DeskSettings.field("1");
     final JLabel outOf = label("/ –", 12, false, hint);
     final JLabel note = label("", 12, false, hint);
-    final Btn prev, next, fit, contents, ocr;
+    final Btn prev, next, fit, contents, ocr, priorHit, nextHit;
+    private String scanWarning = "";
+    private boolean scanCapped;
     private double zoom;
     final PreviewPipe.Session renderer = new PreviewPipe.Session();
     private PreviewPipe task;
@@ -75,7 +77,13 @@ final class PreviewSurface extends DeskUI {
         });
         panel.add(scroll);
         JPanel footer = pane(3, 0);
-        footer.add(contents = PreviewCenter.small("定位", 48, "工作表、命中页与位置", this::showPlaces), "West");
+        JPanel navigation = row(2);
+        navigation.add(contents = PreviewCenter.small("定位", 48, "工作表、命中页与位置", this::showPlaces));
+        navigation.add(priorHit = PreviewCenter.small("↑", 26, "上一处命中   Shift + F3", () -> step(-1)));
+        navigation.add(nextHit = PreviewCenter.small("↓", 26, "下一处命中   F3", () -> step(1)));
+        footer.add(navigation, "West");
+        note.putClientProperty("html.disable", true);
+        note.setMinimumSize(new Dimension(0, 0));
         note.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
         note.addMouseListener(new MouseAdapter() {
             @Override public void mouseClicked(MouseEvent e) { showPlaces(); }
@@ -91,6 +99,8 @@ final class PreviewSurface extends DeskUI {
         next.setEnabled(false);
         prev.setEnabled(false);
         contents.setEnabled(false);
+        priorHit.setEnabled(false);
+        nextHit.setEnabled(false);
         ocr.setEnabled(false);
     }
 
@@ -116,7 +126,11 @@ final class PreviewSurface extends DeskUI {
         loading = true;
         locating = false;
         index = -1;
-        if (scanAll) places = new ArrayList<>();
+        if (scanAll) {
+            places = new ArrayList<>();
+            scanWarning = "";
+            scanCapped = false;
+        }
         result = null;
         image.setPreferredSize(new Dimension(1, 1));
         image.revalidate();
@@ -127,6 +141,8 @@ final class PreviewSurface extends DeskUI {
         prev.setEnabled(false);
         next.setEnabled(false);
         contents.setEnabled(false);
+        priorHit.setEnabled(false);
+        nextHit.setEnabled(false);
         ocr.setEnabled(false);
         message("正在读取原件…");
         owner.counter.setText("");
@@ -143,9 +159,19 @@ final class PreviewSurface extends DeskUI {
             contents.setPreferredSize(new Dimension(result.tabs.isEmpty() ? 48 : 65, 27));
             ocr.setEnabled(ocr.isVisible());
             if (hit.kind == 1 && !scanAll) {
-                places.removeIf(spot -> spot.page == value.page);
+                // Retain OCR occurrence order until the new page has fresh
+                // boxes. Only native text can supersede an OCR page here.
+                places.removeIf(spot -> spot.page == value.page && (!spot.ocr || !value.matches.isEmpty()));
+                for (VisualPage.Spot spot : places)
+                    if (spot.page == value.page && spot.ocr) spot.boxes.clear();
                 places.addAll(value.matches);
+                if (value.warning.isEmpty()) value.warning = scanWarning;
+                value.capped |= scanCapped;
             } else places = new ArrayList<>(value.matches);
+            if (scanAll) {
+                scanWarning = value.warning;
+                scanCapped = value.capped;
+            }
             for (int n : request.cached.keySet()) {
                 if (n > value.total || places.size() >= VisualPage.MATCHES) break;
                 if (places.stream().anyMatch(spot -> spot.page == n)) continue;
@@ -153,10 +179,15 @@ final class PreviewSurface extends DeskUI {
                 page.ocr = true;
                 places.add(page);
             }
+            // A reverse search starts at the last hit in the document.
+            if (scanAll && occurrence < 0 && !places.isEmpty()) {
+                int lastPage = places.stream().mapToInt(p -> p.page).max().getAsInt();
+                if (lastPage != result.page) { load(lastPage, false, -1); return; }
+            }
             arrange(occurrence);
             if (!term.isEmpty() && ocr.isVisible() && (request.cached.containsKey(result.page)
                     || DocumentRenderer.picture(hit.ext))
-                    && places.stream().noneMatch(p -> p.page == value.page && !p.ocr)) boxes();
+                    && places.stream().noneMatch(p -> p.page == value.page && !p.ocr)) boxes(occurrence);
         }, failure -> {
             if (!live(request)) return;
             loading = false;
@@ -168,8 +199,12 @@ final class PreviewSurface extends DeskUI {
     private void arrange(int occurrence) {
         places.sort(Comparator.comparingInt(p -> p.page));
         if (places.size() > VisualPage.MATCHES) {
-            places.subList(VisualPage.MATCHES, places.size()).clear();
-            result.capped = true;
+            // A manually opened page can fall beyond the initial scan.
+            // Preserve its live boxes even when the global list is full.
+            for (int i = places.size() - 1; i >= 0 && places.size() > VisualPage.MATCHES; i--)
+                if (places.get(i).page != result.page) places.remove(i);
+            if (places.size() > VisualPage.MATCHES) places.subList(VisualPage.MATCHES, places.size()).clear();
+            scanCapped = result.capped = true;
         }
         int first = -1, last = -1;
         for (int i = 0; i < places.size(); i++) {
@@ -179,6 +214,8 @@ final class PreviewSurface extends DeskUI {
         }
         index = first < 0 ? -1 : occurrence < 0 ? last : Math.min(first + occurrence, last);
         contents.setEnabled(!result.tabs.isEmpty() || !places.isEmpty());
+        priorHit.setEnabled(places.size() > 1 || index < 0 && !places.isEmpty());
+        nextHit.setEnabled(priorHit.isEnabled());
         updateNote();
         scroll.getViewport().setViewPosition(new Point());
         refreshPicture(true);
@@ -315,14 +352,27 @@ final class PreviewSurface extends DeskUI {
                 int next = Math.min(end, i + count);
                 JMenu group = new JMenu((sheet ? "工作表  " : "命中  ") + (i + 1) + " – " + next);
                 target.add(group);
-                addItems(group.getPopupMenu(), i, next, sheet);
+                // Build only the opened branch. Large workbooks can have
+                // 1,500 hits, far more than fit into the popup at once.
+                final int start = i;
+                group.addMenuListener(new javax.swing.event.MenuListener() {
+                    public void menuSelected(javax.swing.event.MenuEvent e) {
+                        if (group.getItemCount() == 0 && result != null &&
+                                next <= (sheet ? result.tabs.size() : places.size()))
+                            addItems(group.getPopupMenu(), start, next, sheet);
+                    }
+                    public void menuDeselected(javax.swing.event.MenuEvent e) {}
+                    public void menuCanceled(javax.swing.event.MenuEvent e) {}
+                });
                 i = next;
             } else {
                 final int n = i++;
                 String caption = sheet ? result.tabs.get(n).title : places.get(n).label;
                 JMenuItem action = new JMenuItem();
                 action.putClientProperty("html.disable", true);
-                action.setText((sheet ? "工作表  " : (n + 1) + "    ") + VisualPage.clip(caption, 48));
+                action.setText((sheet ? "工作表  " : (n == index ? "✓ " : "") + (n + 1) + "    ")
+                        + VisualPage.clip(caption, 48));
+                action.setToolTipText(" " + caption);
                 int page = sheet ? result.tabs.get(n).page : places.get(n).page;
                 action.addActionListener(e -> { if (sheet) load(page, false, 0); else go(n); });
                 target.add(action);
@@ -393,6 +443,16 @@ final class PreviewSurface extends DeskUI {
             MouseAdapter drag = new MouseAdapter() {
                 Point start;
                 @Override public void mousePressed(MouseEvent e) { start = e.getPoint(); }
+                @Override public void mouseClicked(MouseEvent e) {
+                    if (result == null || !SwingUtilities.isLeftMouseButton(e)) return;
+                    double factor = scale();
+                    double x = (e.getX() - origin()) / factor, y = (e.getY() - 4) / factor;
+                    for (int i = 0; i < places.size(); i++) {
+                        VisualPage.Spot spot = places.get(i);
+                        if (spot.page != result.page) continue;
+                        for (Rectangle r : spot.boxes) if (r.contains(x, y)) { go(i); return; }
+                    }
+                }
                 @Override public void mouseDragged(MouseEvent e) {
                     if (start == null) return;
                     Rectangle r = getVisibleRect();

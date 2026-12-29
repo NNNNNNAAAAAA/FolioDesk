@@ -43,7 +43,7 @@ final class OcrWorker implements Closeable {
 
     static String recognize(File source, OcrPages pages, String language, OcrSession.Report report) throws Exception {
         try (OcrWorker worker = new OcrWorker(language, report)) {
-            if (OcrPages.pdf(source)) return worker.pdf(source, pages);
+            if (OcrPages.pdf(source)) return worker.pdf(source, pages, false).text;
             String text = worker.image(source);
             if (text.length() > MAX_TEXT) throw new IOException("识别文字超过单文件保护值，已保留原结果");
             return text;
@@ -53,7 +53,28 @@ final class OcrWorker implements Closeable {
     static final class IdlePage {
         final String text; // null only when an older cache already covered the last physical page
         final int total;
-        IdlePage(String text, int total) { this.text = text; this.total = total; }
+        final OcrPages checked;
+        IdlePage(String text, int total) { this(text, total, null); }
+        IdlePage(String text, int total, OcrPages checked) {
+            this.text = text;
+            this.total = total;
+            this.checked = checked;
+        }
+
+        OcrText record(String key, OcrPages request) throws IOException {
+            OcrText value = OcrText.create(key, text, checked == null ? request : checked);
+            return total == 0 ? value : value.withTotal(key, total);
+        }
+    }
+
+    static OcrText fill(File source, String language, String key, OcrText known, int limit) throws Exception {
+        OcrPages missing = OcrPages.missing(known, 1, limit);
+        if (missing == null) return known;
+        try (OcrWorker worker = new OcrWorker(language, null)) {
+            IdlePage page = worker.pdf(source, missing, true);
+            if (page.text == null && known != null) return known.withTotal(key, page.total);
+            return page.record(key, missing);
+        }
     }
 
     static IdlePage idle(File source, OcrPages pages, String language, OcrSession.Check gate) throws Exception {
@@ -61,15 +82,12 @@ final class OcrWorker implements Closeable {
         if (pages.numbers.length != 1) throw new IOException("后台一次仅识别一页。");
         try (OcrWorker worker = new OcrWorker(language, null, gate)) {
             if (!OcrPages.pdf(source)) return new IdlePage(worker.image(source), 0);
-            String result = worker.pdf(source, pages);
-            int total;
-            try (DataInputStream input = new DataInputStream(
-                    Files.newInputStream(worker.scratch.resolve(OcrPage.PAGE_COUNT), LinkOption.NOFOLLOW_LINKS))) {
-                total = input.readInt();
-                if (total < 1 || (result == null) != (pages.numbers[0] > total) || input.read() != -1)
-                    throw new IOException("无法核对 PDF 页数。");
-            }
-            return new IdlePage(result, total);
+            int first = pages.numbers[0];
+            // Read only a short run of missing pages within the configured
+            // prefix. The renderer never sends more than one bitmap per tick.
+            OcrPages missing = OcrPages.missing(DeskLibrary.cachedOcr(DeskLibrary.id(source)),
+                    first, DeskLibrary.cfg.ocrIdlePages);
+            return worker.pdf(source, missing == null ? pages : missing, true);
         }
     }
 
@@ -112,7 +130,7 @@ final class OcrWorker implements Closeable {
         process.getOutputStream().close();
     }
 
-    private String pdf(File source, OcrPages pages) throws Exception {
+    private IdlePage pdf(File source, OcrPages pages, boolean automatic) throws Exception {
         String java = new File(System.getProperty("java.home"), "bin/java.exe").getCanonicalPath();
         String cp = PdfOpen.pageClasspath();
         // Reuse only PDFBox's small system-font catalog, never rendered pages.
@@ -120,8 +138,10 @@ final class OcrWorker implements Closeable {
         Path catalog = fonts.resolve(".pdfbox.cache");
         if (Files.exists(catalog, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(catalog, LinkOption.NOFOLLOW_LINKS))
             fonts = scratch;
-        ProcessBuilder command = new ProcessBuilder(java, "-Xmx192m", "-Djava.awt.headless=true", "-XX:TieredStopAtLevel=1",
-                "-Djava.io.tmpdir=" + scratch, "-Dpdfbox.fontcache=" + fonts, "-Dfoliodesk.pageCount=" + (gate != null),
+        ProcessBuilder command = new ProcessBuilder(java, "-Xmx192m", "-XX:+UseSerialGC",
+                "-Djava.awt.headless=true", "-XX:TieredStopAtLevel=1",
+                "-Djava.io.tmpdir=" + scratch, "-Dpdfbox.fontcache=" + fonts,
+                "-Dfoliodesk.fill=" + automatic, "-Dfoliodesk.idle=" + (gate != null),
                 "-cp", cp, "OcrPage");
         Path ready = scratch.resolve(OcrPage.READY);
         byte[] discard = new byte[8192];
@@ -158,18 +178,42 @@ final class OcrWorker implements Closeable {
             checkDeadline(phase);
             switch (renderer.exitValue()) {
                 case OcrPage.PAGE_MISSING:
-                    if (gate != null) return null;
                     throw new IOException("选择的页码超出此 PDF 的总页数，请检查页码。");
                 case OcrPage.LOCKED: throw new IOException("此 PDF 已加密或限制文本提取");
                 case OcrPage.NO_MEMORY: throw new IOException("此 PDF 渲染超出内存保护值");
                 case 0:
-                    if (received > 0 && (!pages.explicit || received == pages.numbers.length)) return text.toString();
+                    if (automatic) return coverage(pages, received, text.toString());
+                    if (received > 0 && (!pages.explicit || received == pages.numbers.length))
+                        return new IdlePage(text.toString(), 0);
                     break;
                 default: break;
             }
             throw new IOException("无法渲染 PDF，请检查文件是否损坏。");
         } finally {
             finish(renderer);
+        }
+    }
+
+    // The PDF child emits only requested rasters. Restore physical page breaks
+    // from a bounded mask, even when every page had an existing text layer.
+    private IdlePage coverage(OcrPages pages, int received, String text) throws IOException {
+        try (DataInputStream input = new DataInputStream(
+                Files.newInputStream(scratch.resolve(OcrPage.PAGE_COUNT), LinkOption.NOFOLLOW_LINKS))) {
+            int total = input.readInt(), count = input.readInt(), mask = input.readInt();
+            int expected = 0;
+            for (int page : pages.numbers) if (page <= total) expected++;
+            if (total < 1 || count < 0 || count > expected || (count == 0) != (expected == 0)
+                    || (gate == null ? count != expected : mask != 0 && (mask != 1 || count != 1))
+                    || mask >>> count != 0 || Integer.bitCount(mask) != received || input.read() != -1)
+                throw new IOException("无法核对 PDF 页数。");
+            if (count == 0) return new IdlePage(null, total);
+            String[] parts = text.split("\f", -1);
+            StringBuilder result = new StringBuilder();
+            for (int i = 0, next = 0; i < count; i++) {
+                if (i > 0) result.append('\f');
+                if ((mask & (1 << i)) != 0) result.append(parts[next++]);
+            }
+            return new IdlePage(result.toString(), total, pages.first(count));
         }
     }
 
@@ -191,14 +235,17 @@ final class OcrWorker implements Closeable {
     private String readImage(File source, long phase) throws Exception {
         boolean multi = OcrSession.multi(language);
         ProcessBuilder command = multi ? OcrSession.command("-Session") : OcrSession.command("-Language", language);
+        command.command().add("-Prepare");
         Process proc = command.directory(DeskLibrary.temp).start();
         try {
             // Send the local path on stdin so command lines don't reveal document names.
             OutputStream stdin = proc.getOutputStream();
             stdin.write((source.getCanonicalPath() + "\n").getBytes(StandardCharsets.UTF_8));
+            stdin.flush();
+            OcrSession session = new OcrSession(proc, () -> checkDeadline(phase));
+            OcrQuality quality = session.prepare();
+            if (report != null) report.prepared(quality);
             if (multi) {
-                stdin.flush();
-                OcrSession session = new OcrSession(proc, () -> checkDeadline(phase));
                 OcrSession.Result page = session.recognize(language);
                 if (report != null) report.add(page);
                 return ViewOcr.layout(page, 0, 0).text.toString();

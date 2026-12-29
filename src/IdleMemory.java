@@ -56,6 +56,7 @@ final class IdleMemory extends DeskUI {
             showHits();
         }
         worker.execute(() -> {
+            SearchCandidates.clear();
             Runtime rt = Runtime.getRuntime();
             if (rt.totalMemory() - rt.freeMemory() > 96 * MB) rt.gc();
         });
