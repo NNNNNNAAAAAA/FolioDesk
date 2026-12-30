@@ -48,9 +48,11 @@
 !/test/Acceptance.java
 !/test/AcceptanceCorpus.java
 !/test/acceptance.ps1
+!/test/verify-windows.ps1
 !/.github/
 !/.github/workflows/
 !/.github/workflows/release.yml
+!/.github/workflows/windows-verify.yml
 !/packaging/
 !/packaging/Portable.cs
 !/packaging/VERSION

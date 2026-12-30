@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: EPL-1.0
+name: Windows verification
+
+on:
+  push:
+    branches: [ci/windows-verify]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: folio-windows-verify
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    if: github.repository_id == '1506892240' && github.event.repository.private == false && github.event.deleted == false
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Fetch and verify the portable test runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Same public distribution and SHA-256 as packaging/Portable.cs.
+          $name = 'DocFetcher-1.1.27-Windows-64bit-Portable'
+          $expected = 'ae76d2070f15f34838ca4dcd60b48506e503cc58e7310dcd4cbed07f27f2dc96'
+          $archive = Join-Path $env:RUNNER_TEMP "$name.zip"
+          $verified = $false
+          foreach ($mirror in 'downloads.sourceforge.net','unlimited.dl.sourceforge.net','netix.dl.sourceforge.net') {
+              $url = "https://$mirror/project/docfetcher/docfetcher/1.1.27/$name.zip"
+              & curl.exe -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 --max-filesize 134217728 -o $archive $url
+              if ($LASTEXITCODE -eq 0 -and (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -eq $expected) {
+                  $verified = $true
+                  break
+              }
+          }
+          if (!$verified) { throw 'Unable to obtain the pinned DocFetcher archive.' }
+          [IO.Compression.ZipFile]::ExtractToDirectory($archive, $env:RUNNER_TEMP)
+          "FOLIO_ENGINE=$(Join-Path $env:RUNNER_TEMP $name)" >> $env:GITHUB_ENV
+          Write-Host "Verified DocFetcher 1.1.27 SHA-256 $expected"
+
+      - name: Compile and test indexing, search and incremental changes on synthetic files
+        shell: pwsh
+        run: ./test/verify-windows.ps1 -DocFetcherHome $env:FOLIO_ENGINE -JdkHome $env:JAVA_HOME_8_X64
